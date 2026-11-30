@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.3.0 - 2026-11-30
+
+- Refreshed the marketplace preview to show the normal phone deck, fullscreen
+  media controls, settings, shared launch presets, and Simple UI using sample
+  data and original generic icons.
+
+- Added a browser-saved **Show connection button** setting, enabled by default,
+  to show or hide the indicator in normal, fullscreen, and Simple UI modes
+  without affecting automatic reconnection.
+- Added a connection-status indicator at the left of the workspace row,
+  including fullscreen and Simple UI. Tap for live last-contact details;
+  green, amber, and red distinguish connected, reconnecting, and disconnected
+  states using existing requests, with automatic recovery.
+- Added shared launch presets with a stacked-apps launcher beside Refresh,
+  moving before the exit button in fullscreen. Create, edit, and delete saved
+  app sets under Configure; launching skips App Deck-tracked running apps and
+  reports individual failures without stopping apps. Simple UI hides preset
+  controls without deleting saved presets.
+- Kept the scratchpad button beside the workspace buttons in landscape
+  fullscreen, matching the other layouts, while right-aligning group buttons
+  with space before the fullscreen exit button.
+- Added an optional Simple UI that shows all apps without group controls while
+  retaining workspace, scratchpad, and media controls.
+- Moved the group buttons into the workspace row in landscape fullscreen;
+  portrait fullscreen keeps them on the next row.
+- Added Work, Personal, Games, and Media groups with shared app assignments
+  and per-browser group filters.
+- Added an independent setting to show media controls outside fullscreen.
+- Added Small and Smaller card sizes below the existing default size.
+- Added an opt-in fullscreen media row using Omarchy's media-key routing, with
+  previous, play/pause, next, and desktop output volume controls. Verified on
+  the phone.
+- Moved the Deck mode exit button to the right end of the workspace row,
+  freeing the space previously reserved at the bottom of the screen.
+- Added a scratchpad toggle beside the workspace buttons, with a visible-state
+  highlight that follows the focused desktop monitor.
+
 ## 0.2.0 - 2026-11-25
 
 - Use the `kelmankenberg` author handle in the plugin manifest.

@@ -9,9 +9,277 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from unittest.mock import patch
 
-from appdeck_server import AppController, AppDeckServer, DeviceStore, focus_workspace, parse_exec, public_origin, public_origins, workspace_snapshot
+from appdeck_server import AppController, AppDeckServer, DeviceStore, focus_workspace, media_action, media_snapshot, parse_exec, public_origin, public_origins, workspace_snapshot
 import connection_setup
 from appearance import DesktopAppearance
+
+
+class MediaTests(unittest.TestCase):
+    def test_media_status_validates_and_limits_untrusted_metadata(self):
+        data = {"hasPlayer": True, "playing": True, "canGoNext": True,
+                "canGoPrevious": False, "canTogglePlaying": True,
+                "title": "a" * 170 + "\n", "artist": "<artist>", "identity": "Player",
+                "artUrl": "https://example.invalid/private"}
+        with patch("appdeck_server.omarchy_command", return_value=json.dumps(data)):
+            result = media_snapshot()
+        self.assertEqual(len(result["title"]), 160)
+        self.assertEqual(result["artist"], "<artist>")
+        self.assertNotIn("artUrl", result)
+        data["playing"] = "true"
+        with patch("appdeck_server.omarchy_command", return_value=json.dumps(data)):
+            with self.assertRaisesRegex(RuntimeError, "invalid media status"):
+                media_snapshot()
+
+    def test_actions_are_fixed_and_failed_dispatch_is_reported(self):
+        with patch("appdeck_server.omarchy_command", return_value="ok") as command:
+            media_action("play-pause")
+            command.assert_called_with("shell", "media", "playPause")
+            media_action("next")
+            command.assert_called_with("shell", "media", "next")
+            media_action("volume-down")
+            command.assert_called_with("audio", "output", "volume", "-5")
+            media_action("volume-up")
+            command.assert_called_with("audio", "output", "volume", "+5")
+            with self.assertRaisesRegex(RuntimeError, "Invalid media action"):
+                media_action("shell")
+            command.return_value = "unhandled"
+            with self.assertRaisesRegex(RuntimeError, "No media player"):
+                media_action("previous")
+
+    def test_media_routes_require_auth_and_restrict_actions_and_request_body(self):
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "appdeck_server.config_home", return_value=Path(temporary) / "config"
+        ), patch("appdeck_server.state_home", return_value=Path(temporary) / "state"), redirect_stdout(StringIO()):
+            server = AppDeckServer(("127.0.0.1", 0), "bootstrap", AppController())
+            token = server.devices.pair("Phone")
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            headers = {"Authorization": f"Bearer {token}"}
+            try:
+                for path, body in (("/api/media", None), ("/api/media/next", b"")):
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(Request(base + path, data=body), timeout=2)
+                    self.assertEqual(error.exception.code, 401)
+                    error.exception.close()
+                with patch("appdeck_server.media_snapshot", return_value={"playing": True}):
+                    with urlopen(Request(base + "/api/media", headers=headers), timeout=2) as response:
+                        self.assertTrue(json.load(response)["playing"])
+                with patch("appdeck_server.media_action") as action:
+                    with urlopen(Request(base + "/api/media/next", data=b"", headers=headers), timeout=2):
+                        pass
+                    action.assert_called_once_with("next")
+                    for path, body, status in (
+                        ("/api/media/next", b"unexpected", 400),
+                        ("/api/media/shell", b"", 404),
+                    ):
+                        with self.assertRaises(HTTPError) as error:
+                            urlopen(Request(base + path, data=body, headers=headers), timeout=2)
+                        self.assertEqual(error.exception.code, status)
+                        error.exception.close()
+                    action.assert_called_once()
+                with patch("appdeck_server.media_action", side_effect=RuntimeError("No media player")):
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(Request(base + "/api/media/previous", data=b"", headers=headers), timeout=2)
+                    self.assertEqual(error.exception.code, 422)
+                    error.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+
+class PresetTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        for name, value in (("config_home", root / "config"), ("state_home", root / "state")):
+            mocked = patch("appdeck_server." + name, return_value=value)
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        self.catalog = {
+            f"{name}.desktop": {"id": f"{name}.desktop", "name": name.title(), "argv": ["/bin/true"]}
+            for name in ("one", "two", "three")
+        }
+        self.controller = AppController()
+        for app_id in self.catalog:
+            self.controller.set_selected(app_id, True, self.catalog)
+
+    def test_presets_persist_across_app_selection_group_and_order_changes(self):
+        controller = self.controller
+        preset_id = controller.save_preset(None, " Work ", ["one.desktop", "two.desktop"], controller.revision, self.catalog)
+        controller.set_group("one.desktop", "work", controller.revision, self.catalog)
+        order = ["three.desktop", "two.desktop", "one.desktop"]
+        controller.set_order(order, controller.revision, self.catalog)
+        controller.set_selected("two.desktop", False, self.catalog)
+        self.assertEqual(AppController().presets(), [
+            {"id": preset_id, "name": "Work", "apps": ["one.desktop", "two.desktop"]}
+        ])
+        self.assertEqual(controller.app_groups(), {"one.desktop": "work"})
+        with patch.object(controller, "launch") as launch:
+            with self.assertRaisesRegex(RuntimeError, "no longer installed or added"):
+                controller.launch_preset(preset_id, self.catalog)
+            launch.assert_not_called()
+        controller.save_preset(preset_id, "Personal", ["one.desktop"], controller.revision, self.catalog)
+        self.assertEqual(AppController().presets()[0]["name"], "Personal")
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            controller.delete_preset(preset_id, controller.revision - 1, self.catalog)
+        controller.delete_preset(preset_id, controller.revision, self.catalog)
+        self.assertEqual(AppController().presets(), [])
+        self.assertEqual(controller.ordered_ids(self.catalog), ["three.desktop", "one.desktop"])
+
+    def test_launch_skips_running_apps_and_reports_partial_failures_without_stopping(self):
+        controller = self.controller
+        preset_id = controller.save_preset(None, "Work", list(self.catalog), controller.revision, self.catalog)
+        with patch.object(controller, "_is_running", side_effect=lambda app_id: app_id == "one.desktop"), patch.object(
+            controller, "launch", side_effect=[RuntimeError("Could not start"), None]
+        ) as launch, patch.object(controller, "stop") as stop:
+            result = controller.launch_preset(preset_id, self.catalog)
+        self.assertEqual(result, {"started": ["three.desktop"], "running": ["one.desktop"],
+                                  "errors": [{"id": "two.desktop", "error": "Could not start"}]})
+        self.assertEqual([call.args[0] for call in launch.call_args_list], ["two.desktop", "three.desktop"])
+        stop.assert_not_called()
+
+    def test_repeated_launches_do_not_restart_tracked_apps(self):
+        controller = self.controller
+        preset_id = controller.save_preset(None, "Work", ["one.desktop"], controller.revision, self.catalog)
+        running = set()
+        with patch.object(controller, "_is_running", side_effect=lambda app_id: app_id in running), patch.object(
+            controller, "launch", side_effect=lambda app_id, catalog: running.add(app_id)
+        ) as launch:
+            self.assertEqual(controller.launch_preset(preset_id, self.catalog)["started"], ["one.desktop"])
+            self.assertEqual(controller.launch_preset(preset_id, self.catalog)["running"], ["one.desktop"])
+            launch.assert_called_once()
+
+    def test_api_auth_validation_conflicts_and_shared_updates(self):
+        controller = self.controller
+        with patch("appdeck_server.discover_apps", return_value=self.catalog), patch(
+            "appdeck_server.resolve_app_icons", return_value=({}, "")
+        ), redirect_stdout(StringIO()):
+            server = AppDeckServer(("127.0.0.1", 0), "bootstrap", controller)
+            token = server.devices.pair("Phone")
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            def call(path, payload=None, authenticated=True):
+                headers = {"Authorization": f"Bearer {token}"} if authenticated else {}
+                body = json.dumps(payload).encode() if payload is not None else None
+                with urlopen(Request(base + path, data=body, headers=headers), timeout=2) as response:
+                    return json.load(response)
+
+            try:
+                body = {"name": "<Work>", "apps": ["one.desktop"], "revision": controller.revision}
+                with self.assertRaises(HTTPError) as error:
+                    call("/api/presets", body, False)
+                self.assertEqual(error.exception.code, 401)
+                error.exception.close()
+                saved = call("/api/presets", body)
+                preset_id = saved["id"]
+                data = call("/api/apps")
+                self.assertEqual(data["presets"][0]["name"], "<Work>")
+                self.assertGreater(data["revision"], body["revision"])
+                for payload, expected in (
+                    (body, 409),
+                    ({"name": "", "apps": ["one.desktop"], "revision": controller.revision}, 400),
+                    ({"name": "Work", "apps": [], "revision": controller.revision}, 400),
+                    ({"name": "Work", "apps": ["one.desktop"] * 2, "revision": controller.revision}, 400),
+                    ({"name": "Work", "apps": ["unknown.desktop"], "revision": controller.revision}, 400),
+                    ({"name": "Work", "apps": ["../bad"], "revision": controller.revision}, 400),
+                    ({"name": "Work", "apps": list(self.catalog) * 11, "revision": controller.revision}, 400),
+                    ({"name": "Bad\nname", "apps": ["one.desktop"], "revision": controller.revision}, 400),
+                ):
+                    with self.assertRaises(HTTPError) as error:
+                        call("/api/presets", payload)
+                    self.assertEqual(error.exception.code, expected)
+                    error.exception.close()
+                result = {"started": ["one.desktop"], "running": [], "errors": []}
+                with patch.object(controller, "launch_preset", return_value=result) as launch:
+                    request = Request(base + f"/api/presets/{preset_id}/launch", data=b"",
+                                      headers={"Authorization": f"Bearer {token}"})
+                    with urlopen(request, timeout=2) as response:
+                        self.assertEqual(json.load(response), result)
+                    launch.assert_called_once_with(preset_id, self.catalog)
+                    for request_body, authenticated, expected in ((b"", False, 401), (b"{}", True, 400)):
+                        request = Request(base + f"/api/presets/{preset_id}/launch", data=request_body,
+                                          headers={"Authorization": f"Bearer {token}"} if authenticated else {})
+                        with self.assertRaises(HTTPError) as error:
+                            urlopen(request, timeout=2)
+                        self.assertEqual(error.exception.code, expected)
+                        error.exception.close()
+                    launch.assert_called_once()
+                call(f"/api/presets/{preset_id}/delete", {"revision": controller.revision})
+                self.assertEqual(call("/api/apps")["presets"], [])
+                with self.assertRaises(HTTPError) as error:
+                    call(f"/api/presets/{preset_id}", {**body, "revision": controller.revision})
+                self.assertEqual(error.exception.code, 404)
+                error.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+
+class AppGroupTests(unittest.TestCase):
+    def test_group_assignment_is_shared_persistent_and_rejects_stale_requests(self):
+        catalog = {
+            "one.desktop": {"id": "one.desktop", "name": "One", "argv": ["/bin/true"]},
+            "two.desktop": {"id": "two.desktop", "name": "Two", "argv": ["/bin/true"]},
+        }
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "appdeck_server.config_home", return_value=Path(temporary) / "config"
+        ), patch("appdeck_server.state_home", return_value=Path(temporary) / "state"), patch(
+            "appdeck_server.discover_apps", return_value=catalog
+        ), patch("appdeck_server.resolve_app_icons", return_value=({}, "")), redirect_stdout(StringIO()):
+            controller = AppController()
+            controller.set_selected("one.desktop", True, catalog)
+            server = AppDeckServer(("127.0.0.1", 0), "bootstrap", controller)
+            token = server.devices.pair("Phone")
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            def call(path, payload=None, authenticated=True):
+                headers = {"Authorization": f"Bearer {token}"} if authenticated else {}
+                body = json.dumps(payload).encode() if payload is not None else None
+                return urlopen(Request(base + path, data=body, headers=headers), timeout=2)
+
+            try:
+                with self.assertRaises(HTTPError) as error:
+                    call("/api/apps/one.desktop/group", {"group": "work", "revision": 1}, False)
+                self.assertEqual(error.exception.code, 401)
+                error.exception.close()
+                with call("/api/apps") as response:
+                    first = json.load(response)
+                self.assertEqual(first["apps"][0]["group"], "")
+                with call("/api/apps/one.desktop/group", {"group": "work", "revision": first["revision"]}):
+                    pass
+                with call("/api/apps") as response:
+                    second = json.load(response)
+                self.assertEqual(second["apps"][0]["group"], "work")
+                self.assertGreater(second["revision"], first["revision"])
+                self.assertEqual(AppController().app_groups(), {"one.desktop": "work"})
+                for path, payload, expected in (
+                    ("/api/apps/one.desktop/group", {"group": "games", "revision": first["revision"]}, 409),
+                    ("/api/apps/one.desktop/group", {"group": "unknown", "revision": second["revision"]}, 400),
+                    ("/api/apps/one.desktop/group", {"group": [], "revision": second["revision"]}, 400),
+                    ("/api/apps/two.desktop/group", {"group": "media", "revision": second["revision"]}, 409),
+                ):
+                    with self.assertRaises(HTTPError) as error:
+                        call(path, payload)
+                    self.assertEqual(error.exception.code, expected)
+                    error.exception.close()
+                controller.set_selected("one.desktop", False, catalog)
+                controller.set_selected("one.desktop", True, catalog)
+                self.assertEqual(controller.app_groups()["one.desktop"], "work")
+                with call("/api/apps/one.desktop/group", {"group": "", "revision": controller.revision}):
+                    pass
+                self.assertEqual(AppController().app_groups(), {})
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
 
 
 class AppearanceTests(unittest.TestCase):
@@ -233,7 +501,8 @@ class WorkspaceTests(unittest.TestCase):
     def test_snapshot_matches_focused_monitor_block_and_guests(self):
         monitors = [
             {"name": "DP-1", "focused": False, "activeWorkspace": {"id": 1}},
-            {"name": "HDMI-A-1", "focused": True, "activeWorkspace": {"id": 21}},
+            {"name": "HDMI-A-1", "focused": True, "activeWorkspace": {"id": 21},
+             "specialWorkspace": {"name": "special:scratchpad"}},
         ]
         workspaces = [
             {"id": 18, "monitor": "DP-1", "windows": 1},
@@ -252,6 +521,7 @@ class WorkspaceTests(unittest.TestCase):
             mapping.write_text("0\tDP-1\tinfo\n2\tHDMI-A-1\tinfo\n")
             snapshot = workspace_snapshot()
         self.assertEqual(snapshot["active"], 21)
+        self.assertTrue(snapshot["scratchpadActive"])
         self.assertEqual(snapshot["block"], 2)
         self.assertEqual([item["id"] for item in snapshot["workspaces"]], [21, 22, 23, 24, 25, 29, 30, 20])
         self.assertEqual([item["label"] for item in snapshot["workspaces"]], [1, 2, 3, 4, 5, 9, 0, 0])
@@ -261,9 +531,19 @@ class WorkspaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch(
             "appdeck_server.state_home", return_value=Path(temporary)
         ):
-            focused = [{"name": "DP-1", "focused": True, "activeWorkspace": {"id": 14}}]
+            focused = [{"name": "DP-1", "focused": True, "activeWorkspace": {"id": 14},
+                        "specialWorkspace": {"name": ""}}]
             with patch("appdeck_server.hyprctl", side_effect=[json.dumps(focused), "[]"]):
-                self.assertEqual([w["id"] for w in workspace_snapshot()["workspaces"]], [11, 12, 13, 14, 15])
+                snapshot = workspace_snapshot()
+                self.assertEqual([w["id"] for w in snapshot["workspaces"]], [11, 12, 13, 14, 15])
+                self.assertFalse(snapshot["scratchpadActive"])
+            focused[0]["specialWorkspace"]["name"] = "special:qconsole"
+            with patch("appdeck_server.hyprctl", side_effect=[json.dumps(focused), "[]"]):
+                self.assertFalse(workspace_snapshot()["scratchpadActive"])
+            del focused[0]["specialWorkspace"]
+            with patch("appdeck_server.hyprctl", side_effect=[json.dumps(focused), "[]"]):
+                with self.assertRaises(RuntimeError):
+                    workspace_snapshot()
             for monitors in ("not json", "[]", json.dumps([{
                 "name": 'DP-1"); bad()', "focused": True, "activeWorkspace": {"id": 1}
             }])):
@@ -291,7 +571,8 @@ class WorkspaceTests(unittest.TestCase):
                 focus_workspace(12)
 
     def test_workspace_api_requires_auth_and_refreshes_cache_after_focus(self):
-        snapshot = {"monitor": "DP-1", "block": 0, "active": 1, "workspaces": [{"id": 1, "label": 1}]}
+        snapshot = {"monitor": "DP-1", "block": 0, "active": 1, "scratchpadActive": False,
+                    "workspaces": [{"id": 1, "label": 1}]}
         with tempfile.TemporaryDirectory() as temporary, patch(
             "appdeck_server.config_home", return_value=Path(temporary) / "config"
         ), patch("appdeck_server.state_home", return_value=Path(temporary) / "state"), patch(
@@ -303,7 +584,8 @@ class WorkspaceTests(unittest.TestCase):
             thread.start()
             base = f"http://127.0.0.1:{server.server_port}"
             try:
-                for path, data in [("/api/workspaces", None), ("/api/workspaces/1/focus", b"")]:
+                for path, data in [("/api/workspaces", None), ("/api/workspaces/1/focus", b""),
+                                   ("/api/scratchpad/toggle", b"")]:
                     with self.assertRaises(HTTPError) as error:
                         urlopen(Request(base + path, data=data), timeout=2)
                     self.assertEqual(error.exception.code, 401)
@@ -319,6 +601,21 @@ class WorkspaceTests(unittest.TestCase):
                 with urlopen(Request(base + "/api/workspaces", headers=headers), timeout=2):
                     pass
                 self.assertEqual(get_snapshot.call_count, 3)
+                with urlopen(Request(base + "/api/scratchpad/toggle", data=b"", headers=headers), timeout=2):
+                    pass
+                dispatch.assert_called_with("dispatch", 'hl.dsp.workspace.toggle_special("scratchpad")')
+                with urlopen(Request(base + "/api/workspaces", headers=headers), timeout=2):
+                    pass
+                self.assertEqual(get_snapshot.call_count, 4)
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(Request(base + "/api/scratchpad/toggle", data=b"unexpected", headers=headers), timeout=2)
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+                dispatch.return_value = "error"
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(Request(base + "/api/scratchpad/toggle", data=b"", headers=headers), timeout=2)
+                self.assertEqual(error.exception.code, 422)
+                error.exception.close()
                 with self.assertRaises(HTTPError) as error:
                     urlopen(Request(base + "/api/workspaces/2/focus", data=b"", headers=headers), timeout=2)
                 self.assertEqual(error.exception.code, 422)

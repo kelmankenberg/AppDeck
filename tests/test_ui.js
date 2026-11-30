@@ -33,19 +33,36 @@ function createUi(storage = new Map(), options = {}) {
         const index = this.parentElement?.children.indexOf(this) ?? -1;
         return { width: 278, height: 100, left: Math.max(index, 0) * 100, top: 0 };
       },
-      append(child) { child.parentElement = this; this.children.push(child); },
+      append(child) {
+        if (child.parentElement) {
+          const previous = child.parentElement.children;
+          previous.splice(previous.indexOf(child), 1);
+        }
+        child.parentElement = this;
+        this.children.push(child);
+      },
       insertBefore(child, reference) {
-        this.children.splice(this.children.indexOf(child), 1);
+        if (child.parentElement) {
+          const previous = child.parentElement.children;
+          previous.splice(previous.indexOf(child), 1);
+        }
         const index = reference ? this.children.indexOf(reference) : this.children.length;
         this.children.splice(index, 0, child);
+        child.parentElement = this;
       },
       replaceChildren() { this.children = []; },
       addEventListener(event, callback) { this.listeners[event] = callback; },
       setAttribute(name, value) { this.attributes[name] = value; },
+      toggleAttribute(name, enabled) {
+        if (enabled) this.attributes[name] = "";
+        else delete this.attributes[name];
+      },
       querySelector() { return element(); },
       closest() { return this; },
       setPointerCapture() {},
       focus() {},
+      showModal() { this.open = true; },
+      close() { this.open = false; },
       cloneNode() { return element(); },
       remove() { this.removed = true; },
       animate(frames, timing) {
@@ -105,7 +122,8 @@ function createUi(storage = new Map(), options = {}) {
       cancelAnimationFrame() {},
       scrollBy() {},
       matchMedia(query) {
-        return { matches: query === "(display-mode: standalone)" ? Boolean(options.standalone) : Boolean(options.reducedMotion) };
+        return { matches: query === "(display-mode: standalone)" ? Boolean(options.standalone)
+          : query === "(orientation: landscape)" ? Boolean(options.landscape) : Boolean(options.reducedMotion) };
       },
       listeners: {},
       addEventListener(name, callback) { this.listeners[name] = callback; },
@@ -270,6 +288,150 @@ test("install button uses native API and handles installed and failed states", a
   assert.match(installed.elements.get("#install-status").textContent, /running as an installed app/);
 });
 
+test("fullscreen media controls are opt-in and follow selected player status", async () => {
+  const storage = new Map();
+  const calls = [];
+  let playing = true;
+  const ui = createUi(storage, { fetch: async (url) => {
+    calls.push(url);
+    if (url === "/api/media/play-pause") playing = !playing;
+    return { ok: true, async json() {
+      if (url === "/api/media") return {
+        hasPlayer: true, playing, canGoPrevious: true, canGoNext: true, canTogglePlaying: false,
+        title: "<Song>", artist: "Artist", identity: "Player"
+      };
+      return { ok: true };
+    } };
+  } });
+  const document = ui.context.document;
+  document.documentElement.requestFullscreen = async () => {
+    document.fullscreenElement = document.documentElement;
+    document.listeners.fullscreenchange();
+  };
+  document.exitFullscreen = async () => {
+    document.fullscreenElement = null;
+    document.listeners.fullscreenchange();
+  };
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  const bar = ui.elements.get("#media-controls");
+  assert.equal(bar.hidden, true);
+  const preference = ui.elements.get("#show-media-controls");
+  preference.checked = true;
+  preference.listeners.change();
+  assert.equal(storage.get("appdeck-show-media"), "true");
+  assert.equal(bar.hidden, true);
+  await ui.elements.get("#deck-mode-toggle").listeners.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(bar.hidden, false);
+  assert.equal(ui.classes.has("media-visible"), true);
+  assert.equal(ui.elements.get("#media-info").textContent, "<Song> — Artist");
+  assert.equal(ui.elements.get("#media-play-pause").attributes["aria-label"], "Pause");
+  assert.equal(ui.elements.get("#media-play-pause").disabled, false);
+  await ui.elements.get("#media-play-pause").listeners.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ui.elements.get("#media-play-pause").attributes["aria-label"], "Play");
+  await ui.elements.get("#media-volume-up").listeners.click();
+  assert.ok(calls.includes("/api/media/volume-up"));
+  await ui.elements.get("#deck-mode-toggle").listeners.click();
+  assert.equal(bar.hidden, true);
+  assert.equal(ui.classes.has("media-visible"), false);
+  const mediaCalls = calls.filter((url) => url === "/api/media").length;
+  await vm.runInContext("refreshMedia()", ui.context);
+  assert.equal(calls.filter((url) => url === "/api/media").length, mediaCalls);
+  assert.equal(createUi(storage).elements.get("#show-media-controls").checked, true);
+});
+
+test("media controls independently follow fullscreen and non-fullscreen preferences", async () => {
+  const storage = new Map([["appdeck-show-media", "true"]]);
+  const ui = createUi(storage, { fetch: async () => ({ ok: true, async json() {
+    return { hasPlayer: false, playing: false, canGoPrevious: false, canGoNext: false,
+      canTogglePlaying: false, title: "", artist: "", identity: "" };
+  } }) });
+  const normal = ui.elements.get("#show-media-controls-windowed");
+  const fullscreen = ui.elements.get("#show-media-controls");
+  const bar = ui.elements.get("#media-controls");
+  assert.equal(fullscreen.checked, true);
+  assert.equal(normal.checked, false);
+  normal.checked = true;
+  normal.listeners.change();
+  assert.equal(storage.get("appdeck-show-media-windowed"), "true");
+  assert.equal(bar.hidden, true);
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  assert.equal(bar.hidden, false);
+  assert.equal(ui.classes.has("media-visible"), true);
+  vm.runInContext("setDeckMode(true)", ui.context);
+  assert.equal(bar.hidden, false);
+  ui.context.document.fullscreenElement = ui.context.document.documentElement;
+  ui.context.document.listeners.fullscreenchange();
+  assert.equal(bar.hidden, false);
+  fullscreen.checked = false;
+  fullscreen.listeners.change();
+  assert.equal(bar.hidden, true);
+  ui.context.document.fullscreenElement = null;
+  ui.context.document.listeners.fullscreenchange();
+  assert.equal(bar.hidden, false);
+  ui.context.document.hidden = true;
+  ui.context.document.listeners.visibilitychange();
+  assert.equal(bar.hidden, true);
+  ui.context.document.hidden = false;
+  ui.context.document.listeners.visibilitychange();
+  assert.equal(bar.hidden, false);
+  vm.runInContext("setConnected(false)", ui.context);
+  assert.equal(bar.hidden, true);
+  const reloaded = createUi(storage);
+  assert.equal(reloaded.elements.get("#show-media-controls-windowed").checked, true);
+  assert.equal(reloaded.elements.get("#show-media-controls").checked, false);
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("non-fullscreen media preference reports a storage failure", () => {
+  const ui = createUi();
+  ui.context.localStorage.setItem = () => { throw new Error("storage unavailable"); };
+  const normal = ui.elements.get("#show-media-controls-windowed");
+  normal.checked = true;
+  normal.listeners.change();
+  assert.match(ui.elements.get("#preference-error").textContent, /could not be saved/);
+  assert.equal(ui.elements.get("#preference-error").hidden, false);
+});
+
+test("media controls report errors and disable unavailable player actions", async () => {
+  let fail = false;
+  const ui = createUi(new Map(), { fetch: async (url) => {
+    if (url === "/api/media/volume-down") return {
+      ok: false, async json() { return { error: "Audio unavailable" }; }
+    };
+    if (fail) return { ok: false, async json() { return { error: "Media unavailable" }; } };
+    return { ok: true, async json() {
+      return { hasPlayer: false, playing: false, canGoPrevious: false, canGoNext: false,
+        canTogglePlaying: false, title: "", artist: "", identity: "" };
+    } };
+  } });
+  vm.runInContext('token = "paired"; setConnected(true); deckMode = true; showMedia = true; document.fullscreenElement = document.documentElement; updateMediaVisibility()', ui.context);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ui.elements.get("#media-info").textContent, "No media player");
+  assert.equal(ui.elements.get("#media-play-pause").disabled, true);
+  await ui.elements.get("#media-volume-down").listeners.click();
+  assert.match(ui.elements.get("#media-info").textContent, /Audio unavailable/);
+  fail = true;
+  await vm.runInContext("refreshMedia()", ui.context);
+  assert.match(ui.elements.get("#media-info").textContent, /Media unavailable/);
+});
+
+test("media polling stops when hidden and ignores stale responses", async () => {
+  let resolveStatus;
+  const ui = createUi(new Map(), { fetch: () => new Promise((resolve) => { resolveStatus = resolve; }) });
+  vm.runInContext('token = "paired"; setConnected(true); deckMode = true; showMedia = true; document.fullscreenElement = document.documentElement; updateMediaVisibility()', ui.context);
+  ui.context.document.hidden = true;
+  vm.runInContext("updateMediaVisibility()", ui.context);
+  assert.equal(ui.elements.get("#media-controls").hidden, true);
+  resolveStatus({ ok: true, async json() {
+    return { hasPlayer: true, playing: true, canGoPrevious: true, canGoNext: true,
+      canTogglePlaying: true, title: "Stale", artist: "", identity: "" };
+  } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.notEqual(ui.elements.get("#media-info").textContent, "Stale");
+});
+
 test("workspace buttons track desktop changes and switch workspaces", async () => {
   let active = 1;
   const calls = [];
@@ -279,7 +441,7 @@ test("workspace buttons track desktop changes and switch workspaces", async () =
       if (url === "/api/workspaces/2/focus") active = 2;
       return { ok: true, async json() {
         return url === "/api/workspaces"
-          ? { active, workspaces: [1, 2, 3].map((id) => ({ id, label: id })) }
+          ? { active, scratchpadActive: false, workspaces: [1, 2, 3].map((id) => ({ id, label: id })) }
           : { ok: true };
       } };
     }
@@ -298,6 +460,71 @@ test("workspace buttons track desktop changes and switch workspaces", async () =
   await vm.runInContext("loadWorkspaces()", ui.context);
   assert.equal(ui.elements.get("#workspace-buttons").children[2].attributes["aria-pressed"], "true");
   assert.ok(calls.includes("/api/workspaces/2/focus"));
+});
+
+test("scratchpad button follows desktop visibility and toggles without optimistic state", async () => {
+  let active = false;
+  let finishToggle;
+  const calls = [];
+  const ui = createUi(new Map(), {
+    fetch: async (url, options) => {
+      calls.push({ url, options });
+      if (url === "/api/scratchpad/toggle") {
+        await new Promise((resolve) => { finishToggle = resolve; });
+        active = !active;
+      }
+      return { ok: true, async json() {
+        return url === "/api/workspaces"
+          ? { active: 1, scratchpadActive: active, workspaces: [{ id: 1, label: 1 }] }
+          : { ok: true };
+      } };
+    }
+  });
+  const button = ui.elements.get("#scratchpad-toggle");
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  await vm.runInContext("loadWorkspaces()", ui.context);
+  assert.equal(button.attributes["aria-pressed"], "false");
+  assert.equal(button.disabled, false);
+  const pending = button.listeners.click();
+  assert.equal(button.disabled, true);
+  assert.equal(button.attributes["aria-pressed"], "false");
+  await button.listeners.click();
+  finishToggle();
+  await pending;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(button.attributes["aria-pressed"], "true");
+  assert.equal(button.disabled, false);
+  assert.equal(calls.filter(({ url }) => url === "/api/scratchpad/toggle").length, 1);
+  assert.equal(calls.find(({ url }) => url === "/api/scratchpad/toggle").options.method, "POST");
+  active = false;
+  await vm.runInContext("loadWorkspaces()", ui.context);
+  assert.equal(button.attributes["aria-pressed"], "false");
+  vm.runInContext("setConnected(false)", ui.context);
+  assert.equal(button.disabled, true);
+});
+
+test("scratchpad toggle failure is shown and invalid workspace state disables the button", async () => {
+  let valid = true;
+  const ui = createUi(new Map(), {
+    fetch: async (url) => {
+      if (url === "/api/scratchpad/toggle") return {
+        ok: false, async json() { return { error: "Hyprland refused" }; }
+      };
+      return { ok: true, async json() {
+        return { active: 1, scratchpadActive: valid ? true : "yes", workspaces: [{ id: 1, label: 1 }] };
+      } };
+    }
+  });
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  await vm.runInContext("loadWorkspaces()", ui.context);
+  const button = ui.elements.get("#scratchpad-toggle");
+  await button.listeners.click();
+  assert.match(ui.elements.get("#workspace-error").textContent, /Could not toggle scratchpad: Hyprland refused/);
+  assert.equal(button.attributes["aria-pressed"], "true");
+  valid = false;
+  await vm.runInContext("loadWorkspaces()", ui.context);
+  assert.equal(button.disabled, true);
+  assert.match(ui.elements.get("#workspace-error").textContent, /invalid workspace data/);
 });
 
 test("workspace polling pauses when hidden and errors do not hide apps", async () => {
@@ -330,7 +557,7 @@ test("a workspace refresh in flight cannot overwrite a switch", async () => {
       calls++;
       const active = calls === 1 ? 1 : 2;
       const response = { ok: true, async json() {
-        return { active, workspaces: [{ id: 1, label: 1 }, { id: 2, label: 2 }] };
+        return { active, scratchpadActive: false, workspaces: [{ id: 1, label: 1 }, { id: 2, label: 2 }] };
       } };
       if (calls === 1) return new Promise((resolve) => { resolveFirst = () => resolve(response); });
       return Promise.resolve(response);
@@ -460,6 +687,271 @@ test("a heartbeat refreshes changes made from another phone", async () => {
   assert.deepEqual(renderedNames(ui), ["Two", "One"]);
 });
 
+test("group filters preserve ungrouped apps and are saved per browser", () => {
+  const storage = new Map();
+  const ui = createUi(storage);
+  ui.context.testApps = [
+    { id: "one.desktop", name: "One", selected: true, group: "work", state: "stopped" },
+    { id: "two.desktop", name: "Two", selected: true, group: "", state: "stopped" },
+    { id: "three.desktop", name: "Three", selected: true, group: "games", state: "stopped" }
+  ];
+  vm.runInContext("renderApps(testApps)", ui.context);
+  const tabs = ui.elements.get("#group-tabs").children;
+  assert.deepEqual(renderedNames(ui), ["One", "Two", "Three"]);
+  tabs[2].listeners.click();
+  assert.deepEqual(renderedNames(ui), ["One"]);
+  assert.equal(tabs[2].attributes["aria-pressed"], "true");
+  assert.equal(storage.get("appdeck-active-group"), "work");
+  tabs[1].listeners.click();
+  assert.deepEqual(renderedNames(ui), ["Two"]);
+  tabs[5].listeners.click();
+  assert.match(ui.elements.get("#apps").children[0].textContent, /No apps in this group/);
+  vm.runInContext("configuring = true; renderApps(testApps)", ui.context);
+  assert.equal(ui.elements.get("#group-tabs").hidden, true);
+  assert.deepEqual(renderedNames(ui), ["One", "Two", "Three"]);
+  const restored = createUi(storage);
+  restored.context.testApps = ui.context.testApps;
+  vm.runInContext("renderApps(testApps)", restored.context);
+  assert.match(restored.elements.get("#apps").children[0].textContent, /No apps in this group/);
+});
+
+test("Simple UI shows all apps while preserving group, scratchpad, and media preferences", async () => {
+  const storage = new Map([["appdeck-show-media", "true"]]);
+  const ui = createUi(storage, { landscape: true, fetch: async () => ({ ok: true, async json() {
+    return { hasPlayer: false, playing: false, canGoPrevious: false, canGoNext: false,
+      canTogglePlaying: false, title: "", artist: "", identity: "" };
+  } }) });
+  ui.context.testApps = [
+    { id: "one.desktop", name: "One", selected: true, group: "work", state: "stopped" },
+    { id: "two.desktop", name: "Two", selected: true, group: "games", state: "stopped" }
+  ];
+  vm.runInContext('token = "paired"; setConnected(true); appRevision = 1; renderApps(testApps)', ui.context);
+  const tabs = ui.elements.get("#group-tabs");
+  tabs.children[2].listeners.click();
+  assert.deepEqual(renderedNames(ui), ["One"]);
+  vm.runInContext("setDeckMode(true)", ui.context);
+  ui.context.document.fullscreenElement = ui.context.document.documentElement;
+  ui.context.document.listeners.fullscreenchange();
+  assert.equal(tabs.parentElement, ui.elements.get(".workspace-controls"));
+  const simple = ui.elements.get("#simple-ui");
+  assert.equal(simple.checked, false);
+  simple.checked = true;
+  simple.listeners.change();
+  assert.equal(storage.get("appdeck-simple-ui"), "true");
+  assert.equal(storage.get("appdeck-active-group"), "work");
+  assert.equal(tabs.hidden, true);
+  assert.equal(tabs.parentElement, ui.elements.get("#group-row"));
+  assert.deepEqual(renderedNames(ui), ["One", "Two"]);
+  assert.equal(ui.elements.get("#scratchpad-toggle").hidden, undefined);
+  assert.equal(ui.elements.get("#media-controls").hidden, false);
+  vm.runInContext("configuring = true; renderApps(testApps)", ui.context);
+  assert.equal(ui.elements.get("#apps").children[0].children[0].children.length, 2);
+  const restored = createUi(storage);
+  restored.context.testApps = ui.context.testApps;
+  vm.runInContext("renderApps(testApps)", restored.context);
+  assert.equal(restored.elements.get("#simple-ui").checked, true);
+  assert.deepEqual(renderedNames(restored), ["One", "Two"]);
+  simple.checked = false;
+  simple.listeners.change();
+  assert.equal(ui.elements.get("#apps").children[0].children[0].children[2].className, "app-group-label");
+  vm.runInContext("configuring = false; updateGroupPlacement(); renderApps(testApps)", ui.context);
+  assert.equal(tabs.hidden, false);
+  assert.equal(tabs.parentElement, ui.elements.get(".workspace-controls"));
+  assert.deepEqual(renderedNames(ui), ["One"]);
+  assert.equal(ui.elements.get("#media-controls").hidden, false);
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test("Simple UI reports a preference storage failure", () => {
+  const ui = createUi();
+  ui.context.localStorage.setItem = () => { throw new Error("storage unavailable"); };
+  const simple = ui.elements.get("#simple-ui");
+  simple.checked = true;
+  simple.listeners.change();
+  assert.match(ui.elements.get("#preference-error").textContent, /Simple UI preference could not be saved/);
+  assert.equal(ui.elements.get("#preference-error").hidden, false);
+});
+
+test("Simple UI reorders all apps even when a group filter was previously selected", async () => {
+  const storage = new Map([["appdeck-simple-ui", "true"], ["appdeck-active-group", "work"]]);
+  const catalog = [
+    { id: "one.desktop", name: "One", selected: true, group: "work", state: "stopped" },
+    { id: "two.desktop", name: "Two", selected: true, group: "games", state: "stopped" }
+  ];
+  let saved;
+  const ui = createUi(storage, { fetch: async (url, options) => {
+    if (url === "/api/order") saved = JSON.parse(options.body);
+    return { ok: true, async json() { return url === "/api/apps" ? { apps: catalog, revision: 1 } : {}; } };
+  } });
+  await vm.runInContext("loadApps()", ui.context);
+  ui.elements.get("#apps").children[0].listeners.keydown({
+    altKey: true, key: "ArrowRight", preventDefault() {}
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(saved, { order: ["two.desktop", "one.desktop"], revision: 1 });
+});
+
+test("group assignment saves with a revision and reports conflicts", async () => {
+  const catalog = [{ id: "one.desktop", name: "One", selected: true, group: "", state: "stopped" }];
+  const calls = [];
+  let conflict = false;
+  const ui = createUi(new Map(), { fetch: async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith("/group") && !conflict) catalog[0].group = JSON.parse(options.body).group;
+    return { ok: !conflict || !url.endsWith("/group"), async json() {
+      return url === "/api/apps" ? { apps: catalog, revision: 3 }
+        : conflict ? { error: "App selection or group changed." } : { ok: true };
+    } };
+  } });
+  vm.runInContext("configuring = true", ui.context);
+  await vm.runInContext("loadApps()", ui.context);
+  let select = ui.elements.get("#apps").children[0].children[0].children[2].children[0];
+  assert.equal(select.attributes["aria-label"], "Group for One");
+  select.value = "work";
+  await select.listeners.change();
+  const saved = calls.find(({ url }) => url.endsWith("/group"));
+  assert.deepEqual(JSON.parse(saved.options.body), { group: "work", revision: 3 });
+  select = ui.elements.get("#apps").children[0].children[0].children[2].children[0];
+  assert.equal(select.value, "work");
+  conflict = true;
+  select.value = "games";
+  await select.listeners.change();
+  assert.match(ui.elements.get("#app-error").textContent, /Group was not saved.*changed/);
+  select = ui.elements.get("#apps").children[0].children[0].children[2].children[0];
+  assert.equal(select.value, "work");
+});
+
+test("preset editor creates, edits, and deletes shared presets without losing drafts on refresh", async () => {
+  const calls = [];
+  let presets = [];
+  let revision = 1;
+  const catalog = [{ id: "one.desktop", name: "<One>", selected: true, state: "stopped" }];
+  const ui = createUi(new Map(), { fetch: async (url, options) => {
+    calls.push({ url, options });
+    if (url.startsWith("/api/presets")) {
+      const body = JSON.parse(options.body);
+      if (url.endsWith("/delete")) presets = [];
+      else presets = [{ id: "a".repeat(16), name: body.name, apps: body.apps }];
+      revision++;
+    }
+    return { ok: true, async json() { return url === "/api/apps" ? { apps: catalog, presets, revision } : {}; } };
+  } });
+  ui.context.window.confirm = () => true;
+  vm.runInContext('token = "paired"; configuring = true; setConnected(true)', ui.context);
+  await vm.runInContext("loadApps()", ui.context);
+  assert.equal(ui.elements.get("#preset-settings").hidden, false);
+  ui.elements.get("#preset-new").listeners.click();
+  const name = ui.elements.get("#preset-name");
+  name.value = "<Work>";
+  const checkbox = ui.elements.get("#preset-apps").children[0].children[0];
+  checkbox.checked = true;
+  checkbox.listeners.change();
+  await vm.runInContext("loadApps()", ui.context);
+  assert.equal(name.value, "<Work>");
+  await ui.elements.get("#preset-form").listeners.submit({ preventDefault() {} });
+  assert.deepEqual(JSON.parse(calls.find(({ url }) => url === "/api/presets").options.body),
+    { name: "<Work>", apps: ["one.desktop"], revision: 1 });
+  assert.equal(ui.elements.get("#preset-form").hidden, true);
+  assert.equal(ui.elements.get("#preset-config-list").children[0].children[0].textContent, "<Work> (1 app)");
+  ui.elements.get("#preset-config-list").children[0].children[1].children[0].listeners.click();
+  name.value = "Personal";
+  await ui.elements.get("#preset-form").listeners.submit({ preventDefault() {} });
+  assert.equal(presets[0].name, "Personal");
+  await ui.elements.get("#preset-config-list").children[0].children[1].children[1].listeners.click();
+  assert.deepEqual(presets, []);
+  assert.match(ui.elements.get("#preset-error").textContent, /deleted/);
+});
+
+test("preset launch reports partial failures, prevents duplicate taps, and follows Simple UI", async () => {
+  const preset = { id: "b".repeat(16), name: "<Work>", apps: ["one.desktop", "two.desktop"] };
+  let finish;
+  let launches = 0;
+  const ui = createUi(new Map(), { fetch: async (url) => {
+    if (url.endsWith("/launch")) {
+      launches++;
+      await new Promise((resolve) => { finish = resolve; });
+      return { ok: true, async json() {
+        return { started: [], running: ["one.desktop"], errors: [{ id: "two.desktop", error: "Cannot start" }] };
+      } };
+    }
+    return { ok: true, async json() { return { apps: [
+      { id: "one.desktop", name: "One", selected: true, state: "running" },
+      { id: "two.desktop", name: "<Two>", selected: true, state: "stopped" }
+    ], presets: [preset], revision: 1 }; } };
+  } });
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  await vm.runInContext("loadApps()", ui.context);
+  const toggle = ui.elements.get("#presets-toggle");
+  const dialog = ui.elements.get("#preset-dialog");
+  toggle.listeners.click();
+  assert.equal(dialog.open, true);
+  const launch = ui.elements.get("#preset-launch-list").children[0];
+  assert.equal(launch.textContent, "<Work> (2 apps)");
+  const pending = launch.listeners.click();
+  await launch.listeners.click();
+  assert.equal(launches, 1);
+  finish();
+  await pending;
+  assert.match(ui.elements.get("#preset-status").textContent, /1 already running.*<Two>: Cannot start/);
+  assert.equal(ui.elements.get("#preset-status").classList.contains("error"), true);
+  const simple = ui.elements.get("#simple-ui");
+  simple.checked = true;
+  simple.listeners.change();
+  assert.equal(toggle.hidden, true);
+  assert.equal(dialog.open, false);
+  assert.equal(ui.elements.get("#preset-settings").hidden, true);
+  simple.checked = false;
+  simple.listeners.change();
+  assert.equal(toggle.hidden, false);
+  assert.equal(ui.elements.get("#preset-launch-list").children[0].textContent, "<Work> (2 apps)");
+});
+
+test("preset editor retains unsaved input when a revision conflict is reported", async () => {
+  const ui = createUi(new Map(), { fetch: async (url) => ({
+    ok: url === "/api/apps",
+    async json() { return url === "/api/apps" ? {
+      apps: [{ id: "one.desktop", name: "One", selected: true, state: "stopped" }],
+      presets: [], revision: 2
+    } : { error: "Apps or presets changed. Cancel and reopen the preset editor." }; }
+  }) });
+  vm.runInContext("configuring = true", ui.context);
+  await vm.runInContext("loadApps()", ui.context);
+  ui.elements.get("#preset-new").listeners.click();
+  ui.elements.get("#preset-name").value = "Work";
+  await ui.elements.get("#preset-form").listeners.submit({ preventDefault() {} });
+  assert.match(ui.elements.get("#preset-error").textContent, /choose 1 to 32/);
+  const checkbox = ui.elements.get("#preset-apps").children[0].children[0];
+  checkbox.checked = true;
+  checkbox.listeners.change();
+  await ui.elements.get("#preset-form").listeners.submit({ preventDefault() {} });
+  assert.equal(ui.elements.get("#preset-form").hidden, false);
+  assert.equal(ui.elements.get("#preset-name").value, "Work");
+  assert.match(ui.elements.get("#preset-error").textContent, /was not saved.*changed/);
+});
+
+test("reordering a filtered group preserves other apps in the shared order", async () => {
+  let catalog = [
+    { id: "one.desktop", name: "One", selected: true, group: "work", state: "stopped" },
+    { id: "two.desktop", name: "Two", selected: true, group: "games", state: "stopped" },
+    { id: "three.desktop", name: "Three", selected: true, group: "work", state: "stopped" }
+  ];
+  let saved;
+  const ui = createUi(new Map(), { fetch: async (url, options) => {
+    if (url === "/api/order") {
+      saved = JSON.parse(options.body);
+      catalog = saved.order.map((id) => catalog.find((app) => app.id === id));
+    }
+    return { ok: true, async json() { return url === "/api/apps" ? { apps: catalog, revision: 4 } : {}; } };
+  } });
+  await vm.runInContext("loadApps()", ui.context);
+  ui.elements.get("#group-tabs").children[2].listeners.click();
+  const first = ui.elements.get("#apps").children[0];
+  first.listeners.keydown({ altKey: true, key: "ArrowRight", preventDefault() {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(saved, { order: ["three.desktop", "two.desktop", "one.desktop"], revision: 4 });
+  assert.deepEqual(renderedNames(ui), ["Three", "One"]);
+});
+
 test("keyboard reordering reports a conflict and restores the server order", async () => {
   const apps = [
     { id: "one.desktop", name: "One", selected: true, state: "stopped" },
@@ -502,6 +994,188 @@ test("a temporary disconnect recovers the app list without re-pairing", async ()
   assert.equal(ui.elements.get("#app-error").textContent, "");
   assert.deepEqual(renderedNames(ui), ["Bravo", "Zulu"]);
   assert.equal(ui.elements.get("#pairing").hidden, true);
+});
+
+test("connection status shows last contact, stale responses, recovery, and service errors accurately", async () => {
+  let now = 100000;
+  let fail = false;
+  let serviceError = false;
+  const ui = createUi(new Map(), { fetch: async () => {
+    if (fail) throw new Error("Network unavailable");
+    return { ok: !serviceError, async json() { return { error: "App could not start" }; } };
+  } });
+  ui.context.Date = { now: () => now };
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  const button = ui.elements.get("#connection-status");
+  assert.equal(button.dataset.state, "reconnecting");
+  await vm.runInContext('request("/api/ping")', ui.context);
+  assert.equal(button.dataset.state, "connected");
+  button.listeners.click();
+  assert.equal(ui.elements.get("#connection-dialog").open, true);
+  assert.match(ui.elements.get("#connection-last-heard").textContent, /just now/);
+  now += 2000;
+  vm.runInContext("updateConnectionStatus()", ui.context);
+  assert.match(ui.elements.get("#connection-last-heard").textContent, /2 seconds ago/);
+  fail = true;
+  await assert.rejects(vm.runInContext('request("/api/ping")', ui.context), /Network unavailable/);
+  assert.equal(button.dataset.state, "reconnecting");
+  now += 28000;
+  vm.runInContext("updateConnectionStatus()", ui.context);
+  assert.equal(button.dataset.state, "disconnected");
+  assert.match(button.attributes["aria-label"], /30 seconds ago/);
+  now += 30000;
+  vm.runInContext("updateConnectionStatus()", ui.context);
+  assert.match(ui.elements.get("#connection-last-heard").textContent, /1 minute ago/);
+  fail = false;
+  serviceError = true;
+  await assert.rejects(vm.runInContext('request("/api/ping")', ui.context), /App could not start/);
+  assert.equal(button.dataset.state, "connected");
+  ui.elements.get("#connection-close").listeners.click();
+  assert.equal(ui.elements.get("#connection-dialog").open, false);
+});
+
+test("connection status times out silent requests and pauses its clock when hidden or unpaired", async () => {
+  let now = 100000;
+  const intervals = new Map();
+  let nextId = 1;
+  const ui = createUi(new Map(), { fetch: async () => ({
+    ok: true, async json() { return {}; }
+  }) });
+  ui.context.Date = { now: () => now };
+  ui.context.window.setInterval = (callback, delay) => {
+    const id = nextId++;
+    intervals.set(id, { callback, delay });
+    return id;
+  };
+  ui.context.window.clearInterval = (id) => intervals.delete(id);
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  const timer = Array.from(intervals.values()).find((item) => item.delay === 1000);
+  assert.ok(timer);
+  now += 30000;
+  timer.callback();
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "disconnected");
+  assert.match(ui.elements.get("#connection-last-heard").textContent, /not yet/);
+  await vm.runInContext('request("/api/ping")', ui.context);
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "connected");
+  now += 15000;
+  timer.callback();
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "reconnecting");
+  now += 15000;
+  timer.callback();
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "disconnected");
+  ui.context.document.hidden = true;
+  vm.runInContext("startConnectionUpdates()", ui.context);
+  assert.equal(intervals.size, 0);
+  ui.context.document.hidden = false;
+  vm.runInContext("startConnectionUpdates()", ui.context);
+  assert.equal(intervals.size, 1);
+  ui.elements.get("#connection-status").listeners.click();
+  vm.runInContext('token = ""; setConnected(false)', ui.context);
+  assert.equal(intervals.size, 0);
+  assert.equal(ui.elements.get("#connection-dialog").open, false);
+});
+
+test("connection button preference persists across views without losing last contact", async () => {
+  const storage = new Map();
+  const ui = createUi(storage, { fetch: async () => ({
+    ok: true, async json() { return {}; }
+  }) });
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  const toggle = ui.elements.get("#show-connection");
+  const button = ui.elements.get("#connection-status");
+  assert.equal(toggle.checked, true);
+  assert.equal(button.hidden, false);
+  button.listeners.click();
+  toggle.checked = false;
+  toggle.listeners.change();
+  assert.equal(button.hidden, true);
+  assert.equal(ui.elements.get("#connection-dialog").open, false);
+  assert.equal(vm.runInContext("connectionTimer", ui.context), 0);
+  assert.equal(storage.get("appdeck-show-connection"), "false");
+  const restored = createUi(storage);
+  assert.equal(restored.elements.get("#show-connection").checked, false);
+  assert.equal(restored.elements.get("#connection-status").hidden, true);
+  vm.runInContext("setDeckMode(true); simpleUi = true; updateDeckMode()", ui.context);
+  assert.equal(button.hidden, true);
+  button.listeners.click();
+  assert.equal(ui.elements.get("#connection-dialog").open, false);
+  await vm.runInContext('request("/api/ping")', ui.context);
+  toggle.checked = true;
+  toggle.listeners.change();
+  assert.equal(button.hidden, false);
+  assert.equal(button.dataset.state, "connected");
+  assert.notEqual(vm.runInContext("connectionTimer", ui.context), 0);
+  assert.equal(createUi(storage).elements.get("#show-connection").checked, true);
+});
+
+test("connection button reports a preference storage failure", () => {
+  const ui = createUi();
+  ui.context.localStorage.setItem = () => { throw new Error("Storage unavailable"); };
+  ui.elements.get("#show-connection").checked = false;
+  ui.elements.get("#show-connection").listeners.change();
+  assert.equal(ui.elements.get("#connection-status").hidden, true);
+  assert.equal(ui.elements.get("#preference-error").hidden, false);
+  assert.match(ui.elements.get("#preference-error").textContent, /Connection button preference could not be saved/);
+});
+
+test("connection status does not treat an older failed request or a prior pairing as current", async () => {
+  let failOld;
+  let finishOld;
+  const ui = createUi(new Map(), { fetch: (url) => {
+    if (url === "/old-failure") return new Promise((resolve, reject) => { failOld = reject; });
+    if (url === "/old-pairing") return new Promise((resolve) => { finishOld = resolve; });
+    return Promise.resolve({ ok: true, async json() { return {}; } });
+  } });
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  const failed = vm.runInContext('request("/old-failure")', ui.context);
+  await vm.runInContext('request("/current")', ui.context);
+  failOld(new Error("Late failure"));
+  await assert.rejects(failed, /Late failure/);
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "connected");
+  const pending = vm.runInContext('request("/old-pairing")', ui.context);
+  vm.runInContext('token = ""; setConnected(false); token = "new-pairing"; setConnected(true)', ui.context);
+  finishOld({ ok: true, async json() { return {}; } });
+  await pending;
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "reconnecting");
+  assert.match(ui.elements.get("#connection-last-heard").textContent, /not yet/);
+});
+
+test("connection status reacts to offline and online events without losing pairing", async () => {
+  const ui = createUi(new Map(), { navigator: { onLine: true }, fetch: async (url) => ({
+    ok: true, async json() { return url === "/api/apps" ? { apps: [] } : {}; }
+  }) });
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  await vm.runInContext('request("/api/ping")', ui.context);
+  ui.context.navigator.onLine = false;
+  ui.context.window.listeners.offline();
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "disconnected");
+  ui.context.navigator.onLine = true;
+  ui.context.window.listeners.online();
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "reconnecting");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "connected");
+  assert.equal(ui.elements.get("#pairing").hidden, true);
+});
+
+test("proxy failures and unreadable replies do not count as contact with App Deck", async () => {
+  let now = 100000;
+  let badJson = false;
+  const ui = createUi(new Map(), { fetch: async () => ({
+    ok: false, status: 502, async json() {
+      if (badJson) throw new Error("Invalid JSON");
+      return { error: "Bad gateway" };
+    }
+  }) });
+  ui.context.Date = { now: () => now };
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  await assert.rejects(vm.runInContext('request("/api/ping")', ui.context), /Bad gateway/);
+  now += 30000;
+  vm.runInContext("updateConnectionStatus()", ui.context);
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "disconnected");
+  assert.match(ui.elements.get("#connection-last-heard").textContent, /not yet/);
+  badJson = true;
+  await assert.rejects(vm.runInContext('request("/api/ping")', ui.context), /unreadable response/);
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "disconnected");
 });
 
 test("configuration shows added apps first and preserves alphabetical order within each group", () => {
@@ -645,10 +1319,12 @@ test("deck mode persists, restores controls and leaves pairing visible", async (
   const ui = createUi(storage);
   vm.runInContext("setConnected(true)", ui.context);
   const toggle = ui.elements.get("#deck-mode-toggle");
+  assert.equal(toggle.parentElement, ui.elements.get(".deck-controls"));
   await toggle.listeners.click();
+  assert.equal(toggle.parentElement, ui.elements.get(".workspace-controls"));
   assert.equal(toggle.attributes["aria-label"], "Show controls");
-  assert.equal(ui.elements.get("#deck-enter-icon").hidden, true);
-  assert.equal(ui.elements.get("#deck-exit-icon").hidden, false);
+  assert.equal("hidden" in ui.elements.get("#deck-enter-icon").attributes, true);
+  assert.equal("hidden" in ui.elements.get("#deck-exit-icon").attributes, false);
   assert.equal(toggle.attributes["aria-pressed"], "true");
   assert.equal(ui.classes.has("deck-mode"), true);
   assert.equal(storage.get("appdeck-deck-mode"), "true");
@@ -658,9 +1334,11 @@ test("deck mode persists, restores controls and leaves pairing visible", async (
   assert.equal(reloaded.elements.get("#pairing").hidden, false);
   vm.runInContext("setConnected(true)", reloaded.context);
   assert.equal(reloaded.classes.has("deck-mode"), true);
+  assert.equal(reloaded.elements.get("#deck-mode-toggle").parentElement, reloaded.elements.get(".workspace-controls"));
   await reloaded.elements.get("#deck-mode-toggle").listeners.click();
   assert.equal(reloaded.classes.has("deck-mode"), false);
   assert.equal(reloaded.elements.get("#deck-mode-toggle").attributes["aria-label"], "Enter Deck mode");
+  assert.equal(reloaded.elements.get("#deck-mode-toggle").parentElement, reloaded.elements.get(".deck-controls"));
   assert.equal(storage.get("appdeck-deck-mode"), "false");
 });
 
@@ -692,20 +1370,27 @@ test("card size applies immediately and persists in the browser", () => {
   const ui = createUi(storage);
   const selector = ui.elements.get("#card-size");
   assert.equal(selector.value, "default");
-  for (const size of ["large", "larger", "largest", "default"]) {
+  for (const size of ["smaller", "small", "large", "larger", "largest", "default"]) {
     selector.value = size;
     selector.listeners.change();
     assert.equal(ui.elements.get("#apps").dataset.cardSize, size);
     assert.equal(storage.get("appdeck-card-size"), size);
   }
   const widths = [];
-  for (const size of ["large", "larger", "largest"]) {
+  for (const size of ["smaller", "small", "large", "larger", "largest"]) {
     selector.value = size;
     selector.listeners.change();
     widths.push(parseFloat(ui.elements.get("#apps").style.properties["--card-width"]));
   }
-  assert.ok(widths[0] > (278 - 9.6) / 2);
-  assert.ok(widths[1] > widths[0] && widths[2] > widths[1]);
+  const defaultWidth = (278 - 9.6) / 2;
+  assert.ok(widths[0] < widths[1] && widths[1] < defaultWidth);
+  assert.ok(widths[2] > defaultWidth && widths[3] > widths[2] && widths[4] > widths[3]);
+  selector.value = "smaller";
+  selector.listeners.change();
+  assert.equal(createUi(storage).elements.get("#card-size").value, "smaller");
+  selector.value = "small";
+  selector.listeners.change();
+  assert.equal(createUi(storage).elements.get("#card-size").value, "small");
   selector.value = "larger";
   selector.listeners.change();
   const reloaded = createUi(storage);
@@ -815,6 +1500,34 @@ test("deck mode button enters and exits fullscreen, including browser-initiated 
   document.listeners.fullscreenchange();
   assert.equal(ui.classes.has("deck-mode"), false);
   assert.equal(button.attributes["aria-pressed"], "false");
+});
+
+test("group tabs move into the workspace row only in landscape fullscreen", () => {
+  const options = { landscape: true };
+  const ui = createUi(new Map(), options);
+  const tabs = ui.elements.get("#group-tabs");
+  const row = ui.elements.get("#group-row");
+  const workspaces = ui.elements.get(".workspace-controls");
+  const exit = ui.elements.get("#deck-mode-toggle");
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  assert.equal(tabs.parentElement, row);
+  tabs.children[2].listeners.click();
+  vm.runInContext("setDeckMode(true)", ui.context);
+  assert.equal(tabs.parentElement, row);
+  ui.context.document.fullscreenElement = ui.context.document.documentElement;
+  ui.context.document.listeners.fullscreenchange();
+  assert.equal(tabs.parentElement, workspaces);
+  assert.ok(workspaces.children.indexOf(tabs) < workspaces.children.indexOf(exit));
+  options.landscape = false;
+  ui.context.window.listeners.resize();
+  assert.equal(tabs.parentElement, row);
+  assert.equal(tabs.children[2].attributes["aria-pressed"], "true");
+  options.landscape = true;
+  ui.context.window.listeners.resize();
+  assert.equal(tabs.parentElement, workspaces);
+  ui.context.document.fullscreenElement = null;
+  ui.context.document.listeners.fullscreenchange();
+  assert.equal(tabs.parentElement, row);
 });
 
 test("fullscreen denial leaves deck mode usable and reports the failure", async () => {

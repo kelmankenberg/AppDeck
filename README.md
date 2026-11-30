@@ -14,17 +14,66 @@ App Deck shows the first five slots and adds other workspaces when they exist,
 including visiting workspaces. For example, workspace 6 appears when you use
 it and can disappear when it no longer exists. Third-party workspace widgets
 such as Spaces may be configured to show more empty slots than App Deck.
+The separate scratchpad button toggles Omarchy's scratchpad on the focused
+monitor and highlights when it is visible. Add a window to the scratchpad
+on the PC using Super+Alt+S; Super+S toggles it there.
 
-![App Deck with workspace controls, fullscreen centered cards, and appearance settings](preview.png)
+The dot at the left of the workspace row shows **connection status**, including
+in fullscreen and Simple UI. Tap it to see when this phone last heard from the
+PC. Green means a recent response; amber means reconnecting after a failed
+request or 15 seconds without contact. Red means the browser reports being
+offline or there has been no contact for 30 seconds. The display uses existing
+App Deck requests, not extra network polling, and recovers automatically.
+Fullscreen keeps the indicator dot-only; outside fullscreen, reconnecting and
+disconnected labels appear when space permits. A reachable PC can still report
+an app or workspace error without being disconnected.
+Turn off **Configure → Settings → Show connection button** to hide it in all
+views. It is on by default and saved per browser; hiding it does not stop
+automatic reconnection.
 
-*Previews use sample apps, original generic icons, and simulated running states.
-The fullscreen example has desktop colors and horizontal centering enabled.*
+Use **Configure** to assign each added app to **Work**, **Personal**, **Games**,
+or **Media**, or leave it **Ungrouped**. Choose a group above the cards to
+filter the deck; **All** shows every added app. Existing apps start ungrouped.
+Assignments are shared with paired devices, while the selected filter is saved
+per browser. Removing and re-adding an app preserves its group. Reordering
+within a filter changes those cards' positions in the shared All order without
+moving the other cards. In landscape fullscreen, group buttons share the top
+row with the workspaces and Deck mode exit button; in portrait fullscreen they
+remain on the row below.
+
+Create saved app sets under **Configure → Launch presets**. The stacked-apps
+button beside Refresh opens a compact list of presets and app counts; in
+fullscreen it sits immediately before the exit button. Tap a preset to launch
+its apps without stopping anything. Presets are shared with paired devices;
+save up to 20, each containing 1–32 added apps.
+
+Apps already tracked as running by App Deck are left alone. Apps opened outside
+App Deck cannot reliably be detected, so a preset may launch another instance.
+If a preset contains an app that is no longer installed or added, nothing
+launches until you edit it. Other launch failures are reported individually;
+successfully started apps remain open, with no rollback.
+
+Enable **Simple UI** under **Configure → Settings** to show all added apps
+without group or preset controls. Connection status, workspace, scratchpad, and
+optional media controls stay available. Group assignments, the selected filter,
+and saved presets are preserved and return when Simple UI is turned off. This
+setting is off by default and saved per browser.
+
+![App Deck phone controls, fullscreen media, settings, launch presets, and Simple UI](preview.png)
+
+*Previews use sample apps and media, original generic icons, and simulated
+states. The fullscreen example has desktop colors, horizontal centering, and
+media controls enabled.*
+
+[Launch presets preview](screenshots/launch-presets.png) ·
+[Simple UI fullscreen preview](screenshots/simple-ui-fullscreen.png)
 
 Use **Deck mode** to hide the header and controls and request fullscreen.
-**Show controls** restores them and exits fullscreen; the browser's exit
+In Deck mode, **Show controls** is right-aligned on the workspace row; it
+restores the controls and exits fullscreen. The browser's exit
 gesture also leaves Deck mode. Browsers require a fresh tap for fullscreen
 after a page reload, even when Deck mode is remembered. Configuration also
-offers four card sizes, a full-width option, and links to report bugs or request
+offers six card sizes, a full-width option, and links to report bugs or request
 features on GitHub.
 Display preferences are saved in that browser.
 Enable **Center cards horizontally** in Settings to center each row of app
@@ -34,6 +83,17 @@ not affect the configuration list. It is off by default and saved per browser.
 Enable **Confirm before stopping apps** in Settings to ask before stopping a
 running app, with a warning about unsaved work. This option is off by default,
 is saved in that browser, and does not affect launching apps.
+
+Enable **Show media controls in fullscreen** and/or **Show media controls
+outside fullscreen** in Settings to show a bottom row with previous,
+play/pause, next, and volume controls in the desired views. Both preferences are
+off by default and saved per browser; the fullscreen option applies only in
+actual fullscreen. The row shows Omarchy's active media player and uses its
+media-key routing, which may target another supported player when several are
+open. Volume adjusts the desktop output in 5% steps. Media state refreshes
+about every three seconds while visible; the track title and artist appear
+when space permits. Unsupported track-skip buttons are disabled; a failed
+action reports an error.
 
 Under **Settings → Appearance**, **Follow desktop theme** mirrors the active
 Omarchy palette, while **Use desktop wallpaper** shows the current still
@@ -122,9 +182,10 @@ pairing.
 
 **Only pair devices you trust.** A paired phone can change the shared app
 selection and add and launch any discovered desktop app, not just apps already
-shown on the deck. It can also stop App Deck-managed instances and switch the
-focused monitor's workspace and retrieve the desktop palette and wallpaper. Keep the
-pairing code and QR code private.
+shown on the deck. It can also stop App Deck-managed instances, switch the
+focused monitor's workspace, toggle its scratchpad, control desktop media and
+volume, and retrieve the desktop palette, wallpaper, and current media details.
+Keep the pairing code and QR code private.
 
 To manage access, open **Paired devices** in the PC's App Deck bar panel.
 Each paired browser or installed-app profile has its own credential. Set a name
@@ -197,8 +258,10 @@ omarchy plugin validate .
   credential in local storage. The QR secret in `pairing.json` only authorizes
   new pairings, not app control. Anyone with a device credential and network
   access can control App Deck until it is revoked. The API only accepts
-  discovered desktop-app IDs, supported app actions, and workspace switches
-  shown on the focused monitor's workspace bar.
+  discovered desktop-app IDs, supported app actions, workspace switches
+  shown on the focused monitor's workspace bar, the scratchpad toggle, and
+  fixed media and volume actions. Any paired device can read the current media
+  details and use those actions; the media settings only control display.
 - HTTPS protects the phone-to-proxy connection only when the certificate and
   hostname are trusted. The proxy-to-backend connection is local HTTP; local
   processes and proxy administrators remain within the trust boundary.
@@ -206,7 +269,7 @@ omarchy plugin validate .
   shell. Stop targets only the process group App Deck started. Apps that hand
   off to a pre-existing single-instance process may not be trackable or
   stoppable through App Deck.
-- The selected app IDs are stored in
+- Selected app IDs, shared card order, group assignments, and launch presets are stored in
   `~/.config/appdeck/apps.json`. Tracked process IDs are stored in
   `~/.local/state/appdeck/runs.json` so a shell reload can retain stop controls.
 - While a paired phone page is visible, it checks workspace state about every

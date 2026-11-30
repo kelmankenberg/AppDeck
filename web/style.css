@@ -229,6 +229,86 @@ input {
   background: var(--surface);
 }
 
+.preset-list,
+.preset-apps {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.preset-dialog-heading,
+.connection-dialog-heading,
+.preset-config-item,
+.preset-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.preset-config-item {
+  flex-wrap: wrap;
+}
+
+.preset-config-item > span {
+  flex: 1 1 8rem;
+  overflow-wrap: anywhere;
+}
+
+.preset-actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+#preset-form fieldset {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.7rem;
+}
+
+.preset-apps {
+  max-height: 16rem;
+  overflow-y: auto;
+}
+
+.preset-apps label {
+  overflow-wrap: anywhere;
+}
+
+#preset-dialog,
+#connection-dialog {
+  width: min(100% - 2rem, 26rem);
+  max-height: calc(100dvh - 2rem);
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  background: var(--surface);
+  color: var(--text);
+}
+
+#preset-dialog::backdrop,
+#connection-dialog::backdrop {
+  background: #0009;
+}
+
+.preset-dialog-heading,
+.connection-dialog-heading {
+  margin-bottom: 0.75rem;
+}
+
+.preset-dialog-heading h2,
+.connection-dialog-heading h2 {
+  margin: 0;
+}
+
+.preset-list button {
+  overflow-wrap: anywhere;
+}
+
+#preset-status {
+  margin: 0.75rem 0 0;
+}
+
 .settings-card h2,
 .settings-card p {
   margin: 0;
@@ -237,6 +317,10 @@ input {
 .settings-card p {
   color: var(--muted);
   font-size: 0.8rem;
+}
+
+.settings-card .error {
+  color: var(--danger);
 }
 
 .settings-card select {
@@ -290,6 +374,44 @@ input {
   margin-bottom: 0.75rem;
 }
 
+.group-tabs {
+  display: flex;
+  gap: 0.3rem;
+  overflow-x: auto;
+  padding: 0.2rem 0 0.5rem;
+  margin-bottom: 0.25rem;
+}
+
+.group-tabs button {
+  flex: none;
+  min-height: 2.8rem;
+  padding: 0.45rem 0.3rem;
+  font-size: 0.82rem;
+}
+
+.group-tabs button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.app-group-label {
+  display: block;
+  margin-top: 0.35rem;
+  font-size: 0.8rem;
+}
+
+.app-group-select {
+  display: block;
+  max-width: 100%;
+  min-height: 2.4rem;
+  margin-top: 0.2rem;
+  padding: 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--input-bg);
+  color: var(--input-text);
+}
+
 .section-heading {
   margin: 1.5rem 0 1rem;
 }
@@ -298,8 +420,58 @@ input {
   margin: 1.5rem 0;
 }
 
+.workspace-controls {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.connection-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 2.8rem;
+  height: 2.8rem;
+  gap: 0.4rem;
+  padding: 0 0.7rem;
+}
+
+.connection-dot {
+  flex: none;
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 50%;
+  background: #e6b450;
+  outline: 1px solid #0006;
+}
+
+.connection-status[data-state="connected"] .connection-dot {
+  background: #73d894;
+}
+
+.connection-status[data-state="disconnected"] .connection-dot {
+  background: #f07878;
+}
+
+.connection-label {
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+body.deck-mode .connection-status {
+  width: 2.8rem;
+  padding: 0;
+}
+
+body.deck-mode .connection-label {
+  display: none;
+}
+
 .workspace-buttons {
   display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
   gap: 0.5rem;
   overflow-x: auto;
   padding: 0.25rem 0;
@@ -311,13 +483,43 @@ input {
   padding: 0;
 }
 
+.scratchpad-toggle {
+  flex: 0 0 2.8rem;
+  width: 2.8rem;
+  height: 2.8rem;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--card-border);
+}
+
+.scratchpad-toggle[aria-pressed="false"] {
+  background: var(--control);
+  color: var(--quiet-text);
+}
+
+.scratchpad-toggle:disabled {
+  opacity: 0.5;
+}
+
+.scratchpad-toggle svg {
+  width: 1.3rem;
+  height: 1.3rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 .workspace-buttons button.workspace-inactive {
   border: 1px solid var(--border);
   background: var(--control);
   color: var(--quiet-text);
 }
 
-.workspace-buttons button:focus-visible {
+.workspace-buttons button:focus-visible,
+.scratchpad-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -353,20 +555,115 @@ body.deck-mode #refresh {
   display: none;
 }
 
-body.deck-mode .shell {
-  padding-bottom: 5.5rem;
-}
-
 body.deck-mode .section-heading {
+  display: none;
   margin: 0;
 }
 
-body.deck-mode #deck-mode-toggle {
+.workspace-controls #deck-mode-toggle {
+  margin-left: auto;
+}
+
+.workspace-controls #presets-toggle {
+  margin-left: auto;
+}
+
+.workspace-controls:has(#presets-toggle:not([hidden])) #deck-mode-toggle {
+  margin-left: 0;
+}
+
+@media (orientation: landscape) {
+  :fullscreen .workspace-controls:has(.group-tabs) {
+    gap: 0.4rem;
+  }
+
+  :fullscreen .workspace-controls:has(.group-tabs) .scratchpad-toggle {
+    margin-left: 0.6rem;
+  }
+
+  :fullscreen .workspace-controls:has(.group-tabs) .connection-status {
+    margin-right: 0.6rem;
+  }
+
+  :fullscreen .workspace-controls:has(.group-tabs) .workspace-buttons {
+    flex-shrink: 0;
+    max-width: 40%;
+  }
+
+  :fullscreen .workspace-controls .group-tabs {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: calc(100% - 10.2rem);
+    gap: 0.2rem;
+    margin: 0 0 0 auto;
+    padding: 0.25rem 0;
+  }
+
+  :fullscreen .workspace-controls:has(.group-tabs) #presets-toggle {
+    margin-left: 0.6rem;
+  }
+
+  :fullscreen .workspace-controls .group-tabs button {
+    padding-inline: 0.2rem;
+    font-size: 0.75rem;
+  }
+}
+
+.media-bar {
   position: fixed;
-  right: max(1rem, env(safe-area-inset-right));
-  bottom: max(1rem, env(safe-area-inset-bottom));
-  z-index: 1;
-  box-shadow: 0 0.3rem 1rem #0008;
+  z-index: 3;
+  inset: auto 0 0;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.6rem max(0.6rem, env(safe-area-inset-right)) max(0.6rem, env(safe-area-inset-bottom)) max(0.6rem, env(safe-area-inset-left));
+  background: var(--surface);
+  border-top: 1px solid var(--panel-border);
+}
+
+.media-info {
+  min-width: 0;
+  flex: 1 1 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+}
+
+.media-actions {
+  display: flex;
+  flex: 0 1 auto;
+  gap: 0.35rem;
+  overflow-x: auto;
+}
+
+.media-actions button:disabled {
+  opacity: 0.45;
+}
+
+body.media-visible .shell {
+  padding-bottom: calc(5rem + env(safe-area-inset-bottom));
+}
+
+body.media-visible :is(button, input, select, a) {
+  scroll-margin-bottom: calc(5rem + env(safe-area-inset-bottom));
+}
+
+@media (max-width: 360px) {
+  .connection-label {
+    display: none;
+  }
+
+  .media-info:not(.media-message) {
+    display: none;
+  }
+}
+
+@media (max-width: 280px) {
+  body.deck-mode .workspace-controls:has(#connection-status:not([hidden])) {
+    gap: 0.1rem;
+  }
 }
 
 .apps {

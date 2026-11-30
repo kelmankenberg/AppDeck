@@ -37,6 +37,14 @@ MAX_CONFIG_BYTES = 64 * 1024
 MAX_REQUEST_BYTES = 1024
 APP_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
 FIELD_CODE_PATTERN = re.compile(r"%([A-Za-z%])")
+APP_GROUPS = frozenset(("work", "personal", "games", "media"))
+PRESET_ID_PATTERN = re.compile(r"^[a-f0-9]{16}$")
+MAX_PRESETS = 20
+MAX_PRESET_APPS = 32
+
+
+class PresetConflict(RuntimeError):
+    pass
 
 
 def config_home() -> Path:
@@ -351,11 +359,14 @@ def workspace_snapshot() -> dict[str, Any]:
             raise ValueError("No focused monitor")
         monitor = focused.get("name")
         active = focused.get("activeWorkspace", {}).get("id")
+        special = focused.get("specialWorkspace")
         if (
             not isinstance(monitor, str)
             or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", monitor)
             or type(active) is not int
             or not 1 <= active <= 1_000_000
+            or not isinstance(special, dict)
+            or not isinstance(special.get("name"), str)
         ):
             raise ValueError("Invalid focused monitor")
         block = (active - 1) // 10
@@ -395,6 +406,7 @@ def workspace_snapshot() -> dict[str, Any]:
             "monitor": monitor,
             "block": block,
             "active": active,
+            "scratchpadActive": special["name"] == "special:scratchpad",
             "workspaces": [
                 {"id": workspace_id, "label": workspace_id % 10, "occupied": workspace_id in occupied}
                 for workspace_id in ids
@@ -416,6 +428,57 @@ def focus_workspace(workspace_id: int) -> None:
         expression = f'hl.dsp.focus({{ workspace = "{workspace_id}" }})'
     if hyprctl("dispatch", expression).strip() != "ok":
         raise RuntimeError("Hyprland could not switch workspaces.")
+
+
+def toggle_scratchpad() -> None:
+    if hyprctl("dispatch", 'hl.dsp.workspace.toggle_special("scratchpad")').strip() != "ok":
+        raise RuntimeError("Hyprland could not toggle the scratchpad.")
+
+
+def omarchy_command(*args: str) -> str:
+    executable = shutil.which("omarchy")
+    if not executable:
+        raise RuntimeError("Omarchy media controls are unavailable.")
+    try:
+        result = subprocess.run(
+            [executable, *args], capture_output=True, text=True, timeout=4, check=False
+        )
+    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+        raise RuntimeError("Could not communicate with Omarchy media controls.") from error
+    if result.returncode or len(result.stdout) > MAX_CONFIG_BYTES:
+        raise RuntimeError("Omarchy media controls could not complete the request.")
+    return result.stdout.strip()
+
+
+def media_snapshot() -> dict[str, Any]:
+    try:
+        data = json.loads(omarchy_command("shell", "media", "status"))
+        booleans = ("hasPlayer", "playing", "canGoNext", "canGoPrevious", "canTogglePlaying")
+        strings = ("identity", "title", "artist")
+        if (not isinstance(data, dict)
+            or any(type(data.get(key)) is not bool for key in booleans)
+            or any(not isinstance(data.get(key), str) for key in strings)):
+            raise ValueError("Invalid media status")
+        result = {key: data[key] for key in booleans}
+        result.update({
+            key: "".join(char for char in data[key] if char.isprintable())[:160]
+            for key in strings
+        })
+        return result
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("Omarchy returned invalid media status.") from error
+
+
+def media_action(action: str) -> None:
+    controls = {"previous": "previous", "play-pause": "playPause", "next": "next"}
+    volume = {"volume-down": "-5", "volume-up": "+5"}
+    if action in controls:
+        if omarchy_command("shell", "media", controls[action]) != "ok":
+            raise RuntimeError("No media player handled that action.")
+    elif action in volume:
+        omarchy_command("audio", "output", "volume", volume[action])
+    else:
+        raise RuntimeError("Invalid media action.")
 
 
 def _proc_start_time(pid: int) -> str | None:
@@ -465,10 +528,48 @@ class AppController:
             ordered.extend(sorted(selected - seen, key=lambda app_id: (catalog[app_id]["name"].casefold(), app_id)))
             return ordered
 
-    def _save_selection(self, ordered: list[str]) -> None:
-        value = {"apps": sorted(ordered), "order": ordered}
+    def app_groups(self) -> dict[str, str]:
+        data = _read_json(self.config_path, {})
+        groups = data.get("groups", {}) if isinstance(data, dict) else {}
+        if not isinstance(groups, dict):
+            return {}
+        return {
+            app_id: group for app_id, group in groups.items()
+            if isinstance(app_id, str) and APP_ID_PATTERN.fullmatch(app_id)
+            and isinstance(group, str) and group in APP_GROUPS
+        }
+
+    def presets(self) -> list[dict[str, Any]]:
+        data = _read_json(self.config_path, {})
+        values = data.get("presets", []) if isinstance(data, dict) else []
+        if not isinstance(values, list):
+            raise RuntimeError("The saved launch presets are invalid.")
+        presets = []
+        seen = set()
+        for item in values:
+            if (not isinstance(item, dict)
+                or not isinstance(item.get("id"), str) or not PRESET_ID_PATTERN.fullmatch(item["id"])
+                or item["id"] in seen or not isinstance(item.get("name"), str)
+                or not item["name"].strip() or len(item["name"]) > 64
+                or not item["name"].isprintable()
+                or not isinstance(item.get("apps"), list)
+                or not 1 <= len(item["apps"]) <= MAX_PRESET_APPS
+                or not all(isinstance(app_id, str) and APP_ID_PATTERN.fullmatch(app_id) for app_id in item["apps"])
+                or len(set(item["apps"])) != len(item["apps"])):
+                raise RuntimeError("The saved launch presets are invalid.")
+            seen.add(item["id"])
+            presets.append({"id": item["id"], "name": item["name"], "apps": item["apps"]})
+        if len(presets) > MAX_PRESETS:
+            raise RuntimeError("The saved launch presets are invalid.")
+        return presets
+
+    def _save_selection(self, ordered: list[str], groups: dict[str, str] | None = None,
+                        presets: list[dict[str, Any]] | None = None) -> None:
+        value = {"apps": sorted(ordered), "order": ordered,
+                 "groups": self.app_groups() if groups is None else groups,
+                 "presets": self.presets() if presets is None else presets}
         if len((json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")) > MAX_CONFIG_BYTES:
-            raise RuntimeError("Too many apps to save.")
+            raise RuntimeError("App Deck configuration is too large to save.")
         _atomic_write_json(self.config_path, value)
         self.revision += 1
 
@@ -491,6 +592,83 @@ class AppController:
                 raise RuntimeError("App selection or order changed. Refresh and try again.")
             if ordered != current:
                 self._save_selection(ordered)
+
+    def set_group(self, app_id: str, group: str, revision: int, catalog: dict[str, dict[str, Any]]) -> None:
+        if app_id not in catalog:
+            raise KeyError("App is not installed")
+        if group and group not in APP_GROUPS:
+            raise ValueError("Invalid app group")
+        with self.lock:
+            ordered = self.ordered_ids(catalog)
+            if revision != self.revision or app_id not in ordered:
+                raise RuntimeError("App selection or group changed. Refresh and try again.")
+            groups = self.app_groups()
+            if groups.get(app_id, "") == group:
+                return
+            if group:
+                groups[app_id] = group
+            else:
+                groups.pop(app_id, None)
+            self._save_selection(ordered, groups)
+
+    def save_preset(self, preset_id: str | None, name: str, app_ids: list[str], revision: int,
+                    catalog: dict[str, dict[str, Any]]) -> str:
+        if (not isinstance(name, str) or not name.strip() or len(name) > 64 or not name.isprintable()
+            or not isinstance(app_ids, list) or not 1 <= len(app_ids) <= MAX_PRESET_APPS
+            or not all(isinstance(app_id, str) and APP_ID_PATTERN.fullmatch(app_id) for app_id in app_ids)
+            or len(set(app_ids)) != len(app_ids)):
+            raise ValueError("Use a name of up to 64 characters and choose 1 to 32 different apps.")
+        with self.lock:
+            if revision != self.revision:
+                raise PresetConflict("Apps or presets changed. Cancel and reopen the preset editor.")
+            ordered = self.ordered_ids(catalog)
+            if not set(app_ids).issubset(ordered):
+                raise ValueError("Presets can only contain installed apps added to App Deck.")
+            presets = self.presets()
+            if preset_id is None:
+                if len(presets) >= MAX_PRESETS:
+                    raise ValueError("The limit of 20 launch presets has been reached.")
+                preset_id = secrets.token_hex(8)
+                presets.append({"id": preset_id, "name": name.strip(), "apps": app_ids})
+            else:
+                preset = next((item for item in presets if item["id"] == preset_id), None)
+                if preset is None:
+                    raise KeyError("Preset not found")
+                preset.update(name=name.strip(), apps=app_ids)
+            self._save_selection(ordered, presets=presets)
+            return preset_id
+
+    def delete_preset(self, preset_id: str, revision: int, catalog: dict[str, dict[str, Any]]) -> None:
+        with self.lock:
+            if revision != self.revision:
+                raise PresetConflict("Apps or presets changed. Refresh and try again.")
+            presets = self.presets()
+            remaining = [item for item in presets if item["id"] != preset_id]
+            if len(remaining) == len(presets):
+                raise KeyError("Preset not found")
+            self._save_selection(self.ordered_ids(catalog), presets=remaining)
+
+    def launch_preset(self, preset_id: str, catalog: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        with self.lock:
+            preset = next((item for item in self.presets() if item["id"] == preset_id), None)
+            if preset is None:
+                raise KeyError("Preset not found")
+            selected = self.selected_ids(catalog)
+            if not set(preset["apps"]).issubset(selected):
+                raise RuntimeError("Some preset apps are no longer installed or added. Edit the preset before launching.")
+            started = []
+            running = []
+            errors = []
+            for app_id in preset["apps"]:
+                try:
+                    if self._is_running(app_id):
+                        running.append(app_id)
+                    else:
+                        self.launch(app_id, catalog)
+                        started.append(app_id)
+                except (RuntimeError, OSError) as error:
+                    errors.append({"id": app_id, "error": str(error)})
+            return {"started": started, "running": running, "errors": errors}
 
     def _load_runs(self) -> None:
         data = _read_json(self.runs_path, {})
@@ -811,6 +989,12 @@ class AppDeckHandler(http.server.BaseHTTPRequestHandler):
             catalog = self._catalog()
             with self.server.controller.lock:
                 ordered = self.server.controller.ordered_ids(catalog)
+                groups = self.server.controller.app_groups()
+                try:
+                    presets = self.server.controller.presets()
+                except RuntimeError as error:
+                    self._json(503, {"error": str(error)})
+                    return
                 revision = self.server.controller.revision
             selected = set(ordered)
             icons, icon_error = resolve_app_icons({app_id: catalog[app_id] for app_id in selected})
@@ -820,17 +1004,25 @@ class AppDeckHandler(http.server.BaseHTTPRequestHandler):
                     "id": app_id,
                     "name": catalog[app_id]["name"],
                     "selected": app_id in selected,
+                    "group": groups.get(app_id, ""),
                     "state": self.server.controller.state(app_id),
                     "icon": icons.get(app_id, ""),
                 }
                 for app_id in ordered + remaining
             ]
-            self._json(200, {"apps": apps, "iconError": icon_error, "revision": revision})
+            self._json(200, {"apps": apps, "presets": presets, "iconError": icon_error, "revision": revision})
         elif path == "/api/workspaces":
             if not self._require_request():
                 return
             try:
                 self._json(200, self.server.workspaces())
+            except RuntimeError as error:
+                self._json(503, {"error": str(error)})
+        elif path == "/api/media":
+            if not self._require_request():
+                return
+            try:
+                self._json(200, media_snapshot())
             except RuntimeError as error:
                 self._json(503, {"error": str(error)})
         elif path == "/api/appearance":
@@ -862,13 +1054,26 @@ class AppDeckHandler(http.server.BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, "revision": revision})
                 return
 
-            workspace_match = re.fullmatch(r"/api/workspaces/([1-9][0-9]{0,6})/focus", path)
-            if workspace_match:
+            media_match = re.fullmatch(r"/api/media/(previous|play-pause|next|volume-down|volume-up)", path)
+            if media_match:
                 if self.headers.get("Content-Length", "0") != "0":
                     self.close_connection = True
                     self._json(400, {"error": "Invalid request"})
                     return
-                focus_workspace(int(workspace_match.group(1)))
+                media_action(media_match.group(1))
+                self._json(200, {"ok": True})
+                return
+
+            workspace_match = re.fullmatch(r"/api/workspaces/([1-9][0-9]{0,6})/focus", path)
+            if workspace_match or path == "/api/scratchpad/toggle":
+                if self.headers.get("Content-Length", "0") != "0":
+                    self.close_connection = True
+                    self._json(400, {"error": "Invalid request"})
+                    return
+                if workspace_match:
+                    focus_workspace(int(workspace_match.group(1)))
+                else:
+                    toggle_scratchpad()
                 self.server.clear_workspaces()
                 self._json(200, {"ok": True})
                 return
@@ -898,6 +1103,58 @@ class AppDeckHandler(http.server.BaseHTTPRequestHandler):
                     self._json(409, {"error": str(error)})
                     return
                 self._json(200, {"ok": True})
+                return
+
+            preset_match = re.fullmatch(r"/api/presets/([a-f0-9]{16})(?:/(delete|launch))?", path)
+            if path == "/api/presets" or preset_match:
+                preset_id = preset_match.group(1) if preset_match else None
+                action = preset_match.group(2) if preset_match else None
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = -1
+                if length < 0 or length > MAX_CONFIG_BYTES:
+                    self.close_connection = True
+                    self._json(413, {"error": "Invalid request size"})
+                    return
+                if action == "launch":
+                    if length:
+                        self.close_connection = True
+                        self._json(400, {"error": "Invalid request"})
+                        return
+                    try:
+                        result = self.server.controller.launch_preset(preset_id, self._catalog())
+                    except KeyError:
+                        self._json(404, {"error": "Preset not found"})
+                        return
+                    self._json(200, result)
+                    return
+                try:
+                    payload = json.loads(self.rfile.read(length)) if length else None
+                except (ValueError, UnicodeError):
+                    payload = None
+                if not isinstance(payload, dict) or type(payload.get("revision")) is not int:
+                    self._json(400, {"error": "Invalid request"})
+                    return
+                try:
+                    if action == "delete":
+                        self.server.controller.delete_preset(preset_id, payload["revision"], self._catalog())
+                        result = {"ok": True}
+                    else:
+                        saved_id = self.server.controller.save_preset(
+                            preset_id, payload.get("name"), payload.get("apps"), payload["revision"], self._catalog()
+                        )
+                        result = {"ok": True, "id": saved_id}
+                except PresetConflict as error:
+                    self._json(409, {"error": str(error)})
+                    return
+                except ValueError as error:
+                    self._json(400, {"error": str(error)})
+                    return
+                except KeyError:
+                    self._json(404, {"error": "Preset not found"})
+                    return
+                self._json(200, result)
                 return
 
             parts = path.split("/")
@@ -932,6 +1189,23 @@ class AppDeckHandler(http.server.BaseHTTPRequestHandler):
                     self._json(400, {"error": "Invalid request"})
                     return
                 self.server.controller.set_selected(app_id, payload["enabled"], catalog)
+                self._json(200, {"ok": True})
+            elif action == "group":
+                try:
+                    payload = json.loads(body or b"{}")
+                except (ValueError, UnicodeError):
+                    self._json(400, {"error": "Invalid request"})
+                    return
+                if (not isinstance(payload, dict) or not isinstance(payload.get("group"), str)
+                    or (payload["group"] and payload["group"] not in APP_GROUPS)
+                    or type(payload.get("revision")) is not int):
+                    self._json(400, {"error": "Invalid request"})
+                    return
+                try:
+                    self.server.controller.set_group(app_id, payload["group"], payload["revision"], catalog)
+                except RuntimeError as error:
+                    self._json(409, {"error": str(error)})
+                    return
                 self._json(200, {"ok": True})
             elif action == "launch":
                 if app_id not in self.server.controller.selected_ids(catalog):
