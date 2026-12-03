@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2 - 2026-12-03
+
+- Fixed authentication through shared HTTPS proxies: verified phones remain
+  usable when failed attempts are limited, and transient errors no longer
+  erase saved pairings. Confirmed device revocation still requires re-pairing.
+
 ## 0.3.1 - 2026-12-03
 
 - Limited concurrent media commands to two across all paired phones and

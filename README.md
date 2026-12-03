@@ -196,6 +196,12 @@ Tap **Disconnect** and **Confirm disconnect** to revoke just that entry;
 other devices stay paired. A request already in progress may finish.
 Device management is available only on the PC, not through the phone API.
 
+Failed device-credential attempts share a limit when phones connect through the
+same proxy. Already-paired phones with valid credentials continue to work even
+when that limit is reached. Temporary failures do not erase saved pairings;
+the phone asks to pair again when the service confirms its credential was
+revoked or is invalid.
+
 **Disconnect all phones** revokes every device and rotates the QR pairing
 secret and manual code by restarting the service. Apps already launched by
 App Deck are not stopped. Upgrading from the old shared-credential version

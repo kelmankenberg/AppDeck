@@ -36,6 +36,8 @@ PAIRING_ATTEMPTS = 5
 PAIRING_WINDOW_SECONDS = 300
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_REQUEST_BYTES = 1024
+AUTH_FAILURE_LIMIT = 10
+AUTH_FAILURE_WINDOW_SECONDS = 60
 APP_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
 FIELD_CODE_PATTERN = re.compile(r"%([A-Za-z%])")
 APP_GROUPS = frozenset(("work", "personal", "games", "media"))
@@ -907,6 +909,7 @@ class AppDeckServer(http.server.ThreadingHTTPServer):
         ]
         self.origin = self.origins[0]
         self.failed_auth: dict[str, list[float]] = {}
+        self.auth_lock = threading.Lock()
         self.phone_lock = threading.Lock()
         self.phone_connected = False
         self.last_phone_activity: float | None = None
@@ -986,33 +989,46 @@ class AppDeckHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _authorized(self) -> bool | None:
-        now = time.monotonic()
-        address = self.client_address[0]
-        recent = [stamp for stamp in self.server.failed_auth.get(address, []) if now - stamp < 60]
-        if len(recent) >= 10:
-            self.server.failed_auth[address] = recent
-            return False
-
         supplied = self.headers.get("Authorization", "")
         try:
             valid = supplied.startswith("Bearer ") and self.server.devices.authorize(supplied[7:])
         except RuntimeError as error:
+            self.close_connection = True
             self._json(503, {"error": str(error)})
             return None
-        if not valid:
-            recent.append(now)
-        self.server.failed_auth[address] = recent
-        return valid
+        if valid:
+            return True
+        now = time.monotonic()
+        address = self.client_address[0]
+        with self.server.auth_lock:
+            recent = [
+                stamp for stamp in self.server.failed_auth.get(address, [])
+                if now - stamp < AUTH_FAILURE_WINDOW_SECONDS
+            ]
+            if len(recent) >= AUTH_FAILURE_LIMIT:
+                self.server.failed_auth[address] = recent
+                limited = True
+            else:
+                recent.append(now)
+                self.server.failed_auth[address] = recent
+                limited = False
+        if limited:
+            self.close_connection = True
+            self._json(429, {"error": "Too many failed authentication attempts. Try again shortly."})
+            return None
+        return False
 
     def _require_request(self) -> bool:
         if not self._host_is_valid():
+            self.close_connection = True
             self._json(403, {"error": "Invalid host"})
             return False
         authorized = self._authorized()
         if authorized is None:
             return False
         if not authorized:
-            self._json(401, {"error": "Pairing code required"})
+            self.close_connection = True
+            self._json(401, {"error": "Pairing code required", "code": "invalid_device_credential"})
             return False
         self.server.mark_phone_activity()
         return True

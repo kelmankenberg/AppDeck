@@ -293,6 +293,15 @@ function showPairingCodeFromUrl() {
   connect();
 }
 
+class RequestError extends Error {
+  constructor(message, status, code, credential) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.credential = credential;
+  }
+}
+
 async function request(path, options = {}) {
   const requestToken = token;
   const requestId = ++connectionRequestId;
@@ -330,7 +339,8 @@ async function request(path, options = {}) {
     connectionFailed = false;
     updateConnectionStatus();
   }
-  if (!response.ok) throw new Error(payload.error || "Request failed.");
+  if (!response.ok)
+    throw new RequestError(payload.error || "Request failed.", response.status, payload.code, requestToken);
   return payload;
 }
 
@@ -743,14 +753,7 @@ async function loadApps() {
   } catch (error) {
     if (generation !== appsLoadGeneration) return;
     appError.textContent = error.message;
-    if (error.message.includes("Pairing code")) {
-      token = "";
-      clearSavedPairing();
-      window.clearInterval(heartbeatTimer);
-      heartbeatTimer = 0;
-      pairingError.textContent = error.message;
-      setConnected(false);
-    } else {
+    if (!clearRejectedPairing(error)) {
       connectionInterrupted = true;
     }
   }
@@ -767,17 +770,22 @@ async function sendHeartbeat() {
     refreshDesktopAppearance();
   } catch (error) {
     appError.textContent = error.message;
-    if (error.message.includes("Pairing code")) {
-      token = "";
-      clearSavedPairing();
-      window.clearInterval(heartbeatTimer);
-      heartbeatTimer = 0;
-      pairingError.textContent = error.message;
-      setConnected(false);
-    } else {
+    if (!clearRejectedPairing(error)) {
       connectionInterrupted = true;
     }
   }
+}
+
+function clearRejectedPairing(error) {
+  if (!(error instanceof RequestError) || error.status !== 401 ||
+      error.code !== "invalid_device_credential" || !token || error.credential !== token) return false;
+  token = "";
+  clearSavedPairing();
+  window.clearInterval(heartbeatTimer);
+  heartbeatTimer = 0;
+  pairingError.textContent = error.message;
+  setConnected(false);
+  return true;
 }
 
 function clearSavedPairing() {
@@ -904,7 +912,6 @@ async function connect() {
       token = result.token;
       pairingSecret = "";
     }
-    await request("/api/apps");
     sessionStorage.setItem("appdeck-token", token);
     try {
       localStorage.setItem("appdeck-token", token);
@@ -915,11 +922,19 @@ async function connect() {
     pairingCode.value = "";
     setConnected(true);
     await loadApps();
-    startHeartbeat();
+    if (token) startHeartbeat();
   } catch (error) {
-    token = "";
-    pairingError.textContent = error.message;
-    setConnected(false);
+    if (!clearRejectedPairing(error)) {
+      if (token) {
+        appError.textContent = error.message;
+        connectionInterrupted = true;
+        setConnected(true);
+        startHeartbeat();
+      } else {
+        pairingError.textContent = error.message;
+        setConnected(false);
+      }
+    }
   }
 }
 

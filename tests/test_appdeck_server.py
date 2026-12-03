@@ -508,6 +508,61 @@ class AppearanceTests(unittest.TestCase):
 
 
 class DeviceStoreTests(unittest.TestCase):
+    def test_auth_failure_limit_does_not_block_paired_devices_behind_same_proxy(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "appdeck_server.config_home", return_value=Path(temporary) / "config"
+        ), patch("appdeck_server.state_home", return_value=Path(temporary) / "state"), redirect_stdout(StringIO()):
+            server = AppDeckServer(("127.0.0.1", 0), "bootstrap", AppController())
+            tokens = [server.devices.pair("First"), server.devices.pair("Second")]
+            ids = [device["id"] for device in server.devices.list()]
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            def ping(token):
+                request = Request(base + "/api/ping", data=b"", headers={"Authorization": f"Bearer {token}"})
+                try:
+                    with urlopen(request, timeout=5) as response:
+                        return response.status, json.load(response)
+                except HTTPError as error:
+                    try:
+                        return error.code, json.load(error)
+                    finally:
+                        error.close()
+
+            try:
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    failures = list(pool.map(ping, ["x" * 43] * 15))
+                self.assertEqual(sum(status == 401 for status, _ in failures), 10)
+                self.assertEqual(sum(status == 429 for status, _ in failures), 5)
+                self.assertTrue(all(result.get("code") == "invalid_device_credential"
+                                    for status, result in failures if status == 401))
+                for token in tokens:
+                    status, payload = ping(token)
+                    self.assertEqual(status, 200)
+                    self.assertTrue(payload["ok"])
+                self.assertEqual(ping("y" * 43)[0], 429)
+                server.devices.update(ids[0])
+                self.assertEqual(ping(tokens[0])[0], 429)
+                self.assertEqual(ping(tokens[1])[0], 200)
+                with server.auth_lock:
+                    server.failed_auth["127.0.0.1"] = [time.monotonic() - 61] * 10
+                status, payload = ping(tokens[0])
+                self.assertEqual(status, 401)
+                self.assertEqual(payload["code"], "invalid_device_credential")
+                self.assertEqual(ping(tokens[1])[0], 200)
+                with patch.object(server.devices, "authorize", side_effect=RuntimeError("Device store unavailable")):
+                    status, payload = ping(tokens[1])
+                    self.assertEqual(status, 503)
+                    self.assertNotIn("code", payload)
+                self.assertEqual(ping(tokens[1])[0], 200)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
     def test_device_credentials_persist_and_revoke_independently(self):
         with tempfile.TemporaryDirectory() as temporary, patch(
             "appdeck_server.state_home", return_value=Path(temporary)

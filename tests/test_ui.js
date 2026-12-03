@@ -996,6 +996,102 @@ test("a temporary disconnect recovers the app list without re-pairing", async ()
   assert.equal(ui.elements.get("#pairing").hidden, true);
 });
 
+test("transient auth errors do not erase a paired device even when their messages mention pairing", async () => {
+  const storage = new Map([["appdeck-token", "device-token"]]);
+  let status = 429;
+  const ui = createUi(storage, { fetch: async (url) => {
+    if (status !== 200) return {
+      ok: false, status, async json() { return { error: "Pairing code required" }; }
+    };
+    return { ok: true, status, async json() { return url === "/api/apps" ? { apps } : {}; } };
+  } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(storage.get("appdeck-token"), "device-token");
+  assert.equal(ui.elements.get("#pairing").hidden, true);
+  assert.match(ui.elements.get("#app-error").textContent, /Pairing code/);
+  for (status of [503, 401]) {
+    await vm.runInContext("sendHeartbeat()", ui.context);
+    assert.equal(storage.get("appdeck-token"), "device-token");
+    assert.equal(ui.elements.get("#pairing").hidden, true);
+  }
+  status = 200;
+  await vm.runInContext("sendHeartbeat()", ui.context);
+  assert.equal(storage.get("appdeck-token"), "device-token");
+  assert.equal(ui.elements.get("#app-error").textContent, "");
+  assert.deepEqual(renderedNames(ui), ["Bravo", "Zulu"]);
+});
+
+test("a new pairing survives a temporary failure while loading its apps", async () => {
+  const storage = new Map();
+  const session = new Map();
+  let offline = true;
+  const ui = createUi(storage, {
+    sessionStorage: {
+      getItem(key) { return session.get(key) || null; },
+      setItem(key, value) { session.set(key, value); },
+      removeItem(key) { session.delete(key); }
+    },
+    fetch: async (url) => {
+      if (url === "/api/pair") return { ok: true, status: 200, async json() { return { token: "new-token" }; } };
+      if (offline) return { ok: false, status: 503, async json() { return { error: "Temporarily unavailable" }; } };
+      return { ok: true, status: 200, async json() { return url === "/api/apps" ? { apps } : {}; } };
+    }
+  });
+  ui.elements.get("#pairing-code").value = "0012-3456";
+  await vm.runInContext("connect()", ui.context);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(storage.get("appdeck-token"), "new-token");
+  assert.equal(session.get("appdeck-token"), "new-token");
+  assert.equal(ui.elements.get("#pairing").hidden, true);
+  offline = false;
+  await vm.runInContext("sendHeartbeat()", ui.context);
+  assert.deepEqual(renderedNames(ui), ["Bravo", "Zulu"]);
+  assert.equal(storage.get("appdeck-token"), "new-token");
+});
+
+test("a newly paired credential confirmed revoked during initial loading is cleared", async () => {
+  const storage = new Map();
+  const session = new Map();
+  const ui = createUi(storage, {
+    sessionStorage: {
+      getItem(key) { return session.get(key) || null; },
+      setItem(key, value) { session.set(key, value); },
+      removeItem(key) { session.delete(key); }
+    },
+    fetch: async (url) => url === "/api/pair"
+      ? { ok: true, status: 200, async json() { return { token: "revoked-token" }; } }
+      : { ok: false, status: 401, async json() {
+        return { error: "Pairing code required", code: "invalid_device_credential" };
+      } }
+  });
+  ui.elements.get("#pairing-code").value = "0012-3456";
+  await vm.runInContext("connect()", ui.context);
+  assert.equal(storage.has("appdeck-token"), false);
+  assert.equal(session.has("appdeck-token"), false);
+  assert.equal(ui.elements.get("#pairing").hidden, false);
+  assert.equal(vm.runInContext("heartbeatTimer", ui.context), 0);
+});
+
+test("a late rejection for an old credential cannot erase a newer pairing", async () => {
+  let finish;
+  const storage = new Map([["appdeck-token", "old-token"]]);
+  const ui = createUi(new Map(), { fetch: () => new Promise((resolve) => { finish = resolve; }) });
+  ui.context.localStorage = {
+    getItem(key) { return storage.get(key) || null; },
+    setItem(key, value) { storage.set(key, value); },
+    removeItem(key) { storage.delete(key); }
+  };
+  vm.runInContext('token = "old-token"; setConnected(true)', ui.context);
+  const pending = vm.runInContext("sendHeartbeat()", ui.context);
+  vm.runInContext('token = "new-token"; localStorage.setItem("appdeck-token", token)', ui.context);
+  finish({ ok: false, status: 401, async json() {
+    return { error: "Pairing code required", code: "invalid_device_credential" };
+  } });
+  await pending;
+  assert.equal(storage.get("appdeck-token"), "new-token");
+  assert.equal(ui.elements.get("#pairing").hidden, true);
+});
+
 test("connection status shows last contact, stale responses, recovery, and service errors accurately", async () => {
   let now = 100000;
   let fail = false;
@@ -1476,8 +1572,8 @@ test("an expired session shows pairing errors even when deck mode is enabled", a
   const ui = createUi(new Map([["appdeck-deck-mode", "true"]]));
   ui.context.window.clearInterval = () => {};
   ui.context.fetch = async () => ({
-    ok: false,
-    async json() { return { error: "Pairing code required" }; }
+    ok: false, status: 401,
+    async json() { return { error: "Pairing code required", code: "invalid_device_credential" }; }
   });
   vm.runInContext('token = "expired"; setConnected(true)', ui.context);
   await vm.runInContext("loadApps()", ui.context);
@@ -1588,7 +1684,9 @@ test("manual pairing exchanges the short code for the bearer token", async () =>
 test("saved per-device pairing restores on a new session and clears on revocation", async () => {
   const storage = new Map([["appdeck-token", "device-token"]]);
   const ui = createUi(storage, {
-    fetch: async () => ({ ok: false, async json() { return { error: "Pairing code required" }; } })
+    fetch: async () => ({ ok: false, status: 401, async json() {
+      return { error: "Pairing code required", code: "invalid_device_credential" };
+    } })
   });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(ui.elements.get("#pairing").hidden, false);

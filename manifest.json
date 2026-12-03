@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "kelmankenberg.appdeck",
   "name": "App Deck",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "author": "kelmankenberg",
   "description": "Launch and manage Omarchy apps from your phone",
   "kinds": [
