@@ -1178,6 +1178,19 @@ test("proxy failures and unreadable replies do not count as contact with App Dec
   assert.equal(ui.elements.get("#connection-status").dataset.state, "disconnected");
 });
 
+test("a busy media service reports the error without marking the connection offline", async () => {
+  const ui = createUi(new Map(), { fetch: async (url) => ({
+    ok: url !== "/api/media", status: url === "/api/media" ? 429 : 200,
+    async json() { return { error: "Media controls are busy. Try again." }; }
+  }) });
+  vm.runInContext('token = "paired"; setConnected(true)', ui.context);
+  await vm.runInContext('request("/api/ping")', ui.context);
+  vm.runInContext("mediaControls.hidden = false", ui.context);
+  await vm.runInContext("refreshMedia()", ui.context);
+  assert.match(ui.elements.get("#media-info").textContent, /busy/);
+  assert.equal(ui.elements.get("#connection-status").dataset.state, "connected");
+});
+
 test("configuration shows added apps first and preserves alphabetical order within each group", () => {
   const ui = createUi();
   ui.context.testApps = apps;

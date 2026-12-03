@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 - 2026-12-03
+
+- Limited concurrent media commands to two across all paired phones and
+  capped captured output during reads. Excess requests return a busy error;
+  timed-out or oversized commands are terminated and cleaned up.
+
 ## 0.3.0 - 2026-11-30
 
 - Refreshed the marketplace preview to show the normal phone deck, fullscreen

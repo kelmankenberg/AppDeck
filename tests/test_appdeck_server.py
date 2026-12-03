@@ -1,6 +1,10 @@
 import unittest
 import json
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from contextlib import redirect_stdout
 from io import StringIO
@@ -9,12 +13,155 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from unittest.mock import patch
 
-from appdeck_server import AppController, AppDeckServer, DeviceStore, focus_workspace, media_action, media_snapshot, parse_exec, public_origin, public_origins, workspace_snapshot
+from appdeck_server import AppController, AppDeckServer, DeviceStore, focus_workspace, media_action, media_snapshot, omarchy_command, parse_exec, public_origin, public_origins, workspace_snapshot
 import connection_setup
 from appearance import DesktopAppearance
 
 
 class MediaTests(unittest.TestCase):
+    def test_media_command_limits_shared_concurrency_without_waiting(self):
+        slots = threading.BoundedSemaphore(2)
+        reached = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+        started = []
+        results = []
+        errors = []
+        spawn = subprocess.Popen
+
+        def delayed_spawn(*args, **kwargs):
+            with lock:
+                started.append(1)
+                if len(started) == 2:
+                    reached.set()
+            if not release.wait(5):
+                raise RuntimeError("Test did not release subprocesses")
+            return spawn(*args, **kwargs)
+
+        def run():
+            try:
+                results.append(omarchy_command("-c", "print('ok')"))
+            except Exception as error:
+                errors.append(error)
+
+        with patch("appdeck_server.MEDIA_COMMAND_SLOTS", slots), patch(
+            "appdeck_server.shutil.which", return_value=sys.executable
+        ), patch("appdeck_server.subprocess.Popen", side_effect=delayed_spawn):
+            threads = [Thread(target=run) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            try:
+                self.assertTrue(reached.wait(5))
+                with self.assertRaisesRegex(RuntimeError, "busy"):
+                    omarchy_command("-c", "print('unexpected')")
+                self.assertEqual(len(started), 2)
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(timeout=5)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [])
+            self.assertEqual(results, ["ok", "ok"])
+            self.assertEqual(omarchy_command("-c", "print('recovered')"), "recovered")
+
+    def test_media_command_bounds_output_and_discards_stderr(self):
+        with patch("appdeck_server.shutil.which", return_value=sys.executable), patch(
+            "appdeck_server.MAX_MEDIA_OUTPUT_BYTES", 128
+        ):
+            self.assertEqual(omarchy_command("-c", "import sys; sys.stderr.write('e'*1000000); print('ok')"), "ok")
+            self.assertEqual(omarchy_command("-c", "import sys; sys.stdout.write('a'*128)"), "a" * 128)
+            with self.assertRaisesRegex(RuntimeError, "too much output"):
+                omarchy_command("-c", "import sys; sys.stdout.write('a'*1000000)")
+            with self.assertRaisesRegex(RuntimeError, "invalid output"):
+                omarchy_command("-c", "import os; os.write(1, b'\\xff')")
+            with self.assertRaisesRegex(RuntimeError, "could not complete"):
+                omarchy_command("-c", "raise SystemExit(1)")
+            with patch("appdeck_server.subprocess.Popen", side_effect=OSError("spawn failed")):
+                with self.assertRaisesRegex(RuntimeError, "Could not communicate"):
+                    omarchy_command("-c", "pass")
+            self.assertEqual(omarchy_command("-c", "print('recovered')"), "recovered")
+
+    def test_media_command_timeout_kills_and_reaps_process_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = str(Path(temporary) / "child-survived")
+            child = "import pathlib,time; time.sleep(1); pathlib.Path(%r).write_text('alive')" % marker
+            parent = (
+                "import subprocess,sys,time; "
+                "subprocess.Popen([sys.executable,'-c',%r]); time.sleep(10)" % child
+            )
+            spawned = []
+            original = subprocess.Popen
+
+            def record(*args, **kwargs):
+                process = original(*args, **kwargs)
+                spawned.append(process)
+                return process
+
+            with patch("appdeck_server.shutil.which", return_value=sys.executable), patch(
+                "appdeck_server.MEDIA_COMMAND_TIMEOUT_SECONDS", 0.3
+            ), patch("appdeck_server.subprocess.Popen", side_effect=record):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    omarchy_command("-c", parent)
+                self.assertIsNotNone(spawned[0].poll())
+            time.sleep(1.1)
+            self.assertFalse(Path(marker).exists())
+            with patch("appdeck_server.shutil.which", return_value=sys.executable):
+                self.assertEqual(omarchy_command("-c", "print('recovered')"), "recovered")
+
+    def test_media_output_overflow_kills_process_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = str(Path(temporary) / "child-survived")
+            child = "import pathlib,time; time.sleep(1); pathlib.Path(%r).write_text('alive')" % marker
+            parent = (
+                "import os,subprocess,sys,time; subprocess.Popen([sys.executable,'-c',%r]); "
+                "os.write(1,b'x'*10000); time.sleep(10)" % child
+            )
+            with patch("appdeck_server.shutil.which", return_value=sys.executable), patch(
+                "appdeck_server.MAX_MEDIA_OUTPUT_BYTES", 128
+            ):
+                with self.assertRaisesRegex(RuntimeError, "too much output"):
+                    omarchy_command("-c", parent)
+            time.sleep(1.1)
+            self.assertFalse(Path(marker).exists())
+
+    def test_media_timeout_applies_after_stdout_closes(self):
+        with patch("appdeck_server.shutil.which", return_value=sys.executable), patch(
+            "appdeck_server.MEDIA_COMMAND_TIMEOUT_SECONDS", 0.3
+        ):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                omarchy_command("-c", "import os,time; os.close(1); time.sleep(10)")
+
+    def test_media_busy_returns_429_for_status_and_actions(self):
+        slots = threading.BoundedSemaphore(1)
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "appdeck_server.config_home", return_value=Path(temporary) / "config"
+        ), patch("appdeck_server.state_home", return_value=Path(temporary) / "state"), patch(
+            "appdeck_server.MEDIA_COMMAND_SLOTS", slots
+        ), patch("appdeck_server.shutil.which", return_value=sys.executable), redirect_stdout(StringIO()):
+            server = AppDeckServer(("127.0.0.1", 0), "bootstrap", AppController())
+            token = server.devices.pair("Phone")
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            headers = {"Authorization": f"Bearer {token}"}
+            slots.acquire()
+            try:
+                with patch("appdeck_server.subprocess.Popen") as spawn:
+                    for path, body in (("/api/media", None), ("/api/media/next", b"")):
+                        with self.assertRaises(HTTPError) as error:
+                            urlopen(Request(base + path, data=body, headers=headers), timeout=2)
+                        self.assertEqual(error.exception.code, 429)
+                        self.assertIn("busy", json.load(error.exception)["error"])
+                        error.exception.close()
+                    spawn.assert_not_called()
+                with urlopen(Request(base + "/api/ping", data=b"", headers=headers), timeout=2) as response:
+                    self.assertTrue(json.load(response)["ok"])
+            finally:
+                slots.release()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
     def test_media_status_validates_and_limits_untrusted_metadata(self):
         data = {"hasPlayer": True, "playing": True, "canGoNext": True,
                 "canGoPrevious": False, "canTogglePlaying": True,

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shlex
 import shutil
 import signal
@@ -41,9 +42,17 @@ APP_GROUPS = frozenset(("work", "personal", "games", "media"))
 PRESET_ID_PATTERN = re.compile(r"^[a-f0-9]{16}$")
 MAX_PRESETS = 20
 MAX_PRESET_APPS = 32
+MAX_MEDIA_COMMANDS = 2
+MAX_MEDIA_OUTPUT_BYTES = 64 * 1024
+MEDIA_COMMAND_TIMEOUT_SECONDS = 4
+MEDIA_COMMAND_SLOTS = threading.BoundedSemaphore(MAX_MEDIA_COMMANDS)
 
 
 class PresetConflict(RuntimeError):
+    pass
+
+
+class MediaBusy(RuntimeError):
     pass
 
 
@@ -439,15 +448,60 @@ def omarchy_command(*args: str) -> str:
     executable = shutil.which("omarchy")
     if not executable:
         raise RuntimeError("Omarchy media controls are unavailable.")
+    if not MEDIA_COMMAND_SLOTS.acquire(blocking=False):
+        raise MediaBusy("Media controls are busy. Try again.")
     try:
-        result = subprocess.run(
-            [executable, *args], capture_output=True, text=True, timeout=4, check=False
-        )
-    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+        try:
+            process = subprocess.Popen(
+                [executable, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError as error:
+            raise RuntimeError("Could not communicate with Omarchy media controls.") from error
+        deadline = time.monotonic() + MEDIA_COMMAND_TIMEOUT_SECONDS
+        output = bytearray()
+        completed = False
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise RuntimeError("Omarchy media controls timed out.")
+                    chunk = os.read(process.stdout.fileno(), min(8192, MAX_MEDIA_OUTPUT_BYTES + 1 - len(output)))
+                    if not chunk:
+                        selector.unregister(process.stdout)
+                    else:
+                        output.extend(chunk)
+                        if len(output) > MAX_MEDIA_OUTPUT_BYTES:
+                            raise RuntimeError("Omarchy media controls returned too much output.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Omarchy media controls timed out.")
+            try:
+                returncode = process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError("Omarchy media controls timed out.") from error
+            if returncode:
+                raise RuntimeError("Omarchy media controls could not complete the request.")
+            try:
+                result = output.decode("utf-8").strip()
+            except UnicodeError as error:
+                raise RuntimeError("Omarchy media controls returned invalid output.") from error
+            completed = True
+            return result
+        finally:
+            if not completed:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+            process.stdout.close()
+    except OSError as error:
         raise RuntimeError("Could not communicate with Omarchy media controls.") from error
-    if result.returncode or len(result.stdout) > MAX_CONFIG_BYTES:
-        raise RuntimeError("Omarchy media controls could not complete the request.")
-    return result.stdout.strip()
+    finally:
+        MEDIA_COMMAND_SLOTS.release()
 
 
 def media_snapshot() -> dict[str, Any]:
@@ -1023,6 +1077,8 @@ class AppDeckHandler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 self._json(200, media_snapshot())
+            except MediaBusy as error:
+                self._json(429, {"error": str(error)})
             except RuntimeError as error:
                 self._json(503, {"error": str(error)})
         elif path == "/api/appearance":
@@ -1218,6 +1274,8 @@ class AppDeckHandler(http.server.BaseHTTPRequestHandler):
                 self._json(200, {"ok": True})
             else:
                 self._json(404, {"error": "Not found"})
+        except MediaBusy as error:
+            self._json(429, {"error": str(error)})
         except KeyError:
             self._json(404, {"error": "App not found"})
         except RuntimeError as error:
